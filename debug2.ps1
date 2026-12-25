@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
-$API_KEY="AIzaSyC-a5ch9mJYfBC_-6Tagir_FUMgqvfyf78"
+$API_KEY = $env:GEMINI_API_KEY
+if (-not $API_KEY) { throw "Set GEMINI_API_KEY first: $env:GEMINI_API_KEY = '...'" }
 
 $body = @{
     contents = @(

@@ -70,11 +70,11 @@ export async function scheduleDailyReminder(timeStr: string): Promise<boolean> {
       priority: Notifications.AndroidNotificationPriority.HIGH,
     },
     trigger: {
+      type: Notifications.SchedulableTriggerInputTypes.DAILY,
       channelId: 'default',
       hour,
       minute,
-      repeats: true,
-    } as any,
+    },
   });
 
   return true;

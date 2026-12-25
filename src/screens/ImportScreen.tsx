@@ -1,269 +1,214 @@
-import { useVideoPlayer, VideoView } from 'expo-video';
-import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator, Alert, StatusBar, Dimensions, Platform } from 'react-native';
-import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import React, { useRef, useState } from 'react';
+import { Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
-import { useNavigation } from '@react-navigation/native';
+import { useNavigation, useRoute } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { Image, FileText, Camera, ShieldAlert, Cpu, Database, Radio, HelpCircle, ChevronLeft } from 'lucide-react-native';
-import { AppTheme } from '../theme';
+import { Camera, ChevronRight, FileText, Image as ImageIcon, Keyboard } from 'lucide-react-native';
+import { colors, GUTTER, radius } from '../theme';
+import { Button, Screen, Skeleton, Surface, T, TopBar } from '../ui';
+import { FunctionError, MAX_TIMETABLE_BYTES, parseTimetable } from '../services/functions';
+import { selectHasPremium, useAppStore } from '../store';
 import { RootStackParamList } from '../../App';
-import { GeminiService } from '../services/GeminiService';
-import { useAppStore } from '../store';
-
-const { width } = Dimensions.get('window');
 
 export function ImportScreen() {
-  const player = useVideoPlayer(require('../../assets/import_animation.mp4'), player => {
-    player.loop = true;
-  });
-
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-  const userProfile = useAppStore(state => state.userProfile);
-  const subjects = useAppStore(state => state.subjects);
-  const setFirstLaunch = useAppStore(state => state.setFirstLaunch);
-
+  const route = useRoute<any>();
+  const userProfile = useAppStore((s) => s.userProfile);
+  const subjects = useAppStore((s) => s.subjects);
+  const isPremium = useAppStore(selectHasPremium);
+  const setFirstLaunch = useAppStore((s) => s.setFirstLaunch);
   const [loading, setLoading] = useState(false);
-  const [loadingText, setLoadingText] = useState('');
+  // A ref, not state: processFile reads it in the same tick the picker sets it
+  const lastSource = useRef<'camera' | 'gallery' | 'pdf'>('camera');
 
-  useEffect(() => {
-    if (loading) {
-      player.play();
-    } else {
-      player.pause();
-    }
-  }, [loading, player]);
+  const importMode = route.params?.importMode || 'overwrite';
+  const section = userProfile?.section && userProfile.section !== 'N.A.' ? userProfile.section : null;
+
+  const typeItIn = () => navigation.navigate('Timetable', { parsedSubjects: [], importMode: 'merge' });
+
+  const retry = () => {
+    if (lastSource.current === 'pdf') pickPdf();
+    else pickImage(lastSource.current === 'camera');
+  };
 
   const processFile = async (uri: string, mimeType: string) => {
-    setLoading(true);
-    setLoadingText('Parsing Timetable...\nThis may take a minute.');
-    try {
-      const API_KEY = 'AIzaSyC-a5ch9mJYfBC_-6Tagir_FUMgqvfyf78';
-      const fileBase64 = await FileSystem.readAsStringAsync(uri, { encoding: 'base64' });
-      const subjects = await GeminiService.parseTimetableBytes(fileBase64, mimeType, API_KEY, userProfile?.section || 'N.A.');
+    const retryLabel = lastSource.current === 'camera' ? 'Retake photo' : 'Try again';
+    const offerRetry = (title: string, message: string) =>
+      Alert.alert(title, message, [
+        { text: 'Type it in', onPress: typeItIn },
+        { text: retryLabel, onPress: retry },
+      ]);
 
+    setLoading(true);
+    try {
+      const base64 = await FileSystem.readAsStringAsync(uri, { encoding: 'base64' });
+      // Checked again on the server; this just saves uploading a file that will be refused
+      if ((base64.length * 3) / 4 > MAX_TIMETABLE_BYTES) {
+        setLoading(false);
+        offerRetry('That file is too large', 'That file is over 5 MB. Use a smaller photo or PDF.');
+        return;
+      }
+      const parsed = await parseTimetable(base64, mimeType, section || 'N.A.');
       setLoading(false);
-      navigation.navigate('Confirmation', { parsedSubjects: subjects });
+      if (parsed.length === 0) {
+        offerRetry(
+          "Couldn't read that timetable",
+          `No classes${section ? ` for section ${section}` : ''} were found. Try a sharper photo with the whole grid in frame, or type it in.`
+        );
+        return;
+      }
+      navigation.navigate('Timetable', { parsedSubjects: parsed, importMode, isFreshImport: true });
     } catch (e: any) {
       setLoading(false);
-      Alert.alert('Error Processing', e.message || 'Something went wrong');
-    }
-  };
-
-  const pickDocument = async () => {
-    try {
-      const result = await DocumentPicker.getDocumentAsync({ type: 'application/pdf', copyToCacheDirectory: true });
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        processFile(result.assets[0].uri, 'application/pdf');
+      const code = e instanceof FunctionError ? e.code : 'unknown';
+      if (code === 'premium_required') {
+        // The server is the judge: Premium may have ended since the app last checked
+        useAppStore.getState().loadFromServer();
+        navigation.navigate('Premium');
+      } else if (code === 'limit_day' || code === 'limit_semester') {
+        Alert.alert('Scan limit reached', e.message, [
+          { text: 'Type it in', onPress: typeItIn },
+          { text: 'Close', style: 'cancel' },
+        ]);
+      } else if (code === 'too_large' || code === 'unsupported_type' || code === 'offline' || code === 'not_configured') {
+        offerRetry("Couldn't read that timetable", e.message);
+      } else {
+        console.log('Timetable parse failed:', code);
+        offerRetry(
+          "Couldn't read that timetable",
+          'Try a sharper photo with the whole grid in frame, or type it in.'
+        );
       }
-    } catch (err) {
-      console.log('Error picking document:', err);
     }
   };
 
-  const pickImage = async (useCamera: boolean) => {
+  const requirePremium = () => {
+    if (isPremium) return true;
+    navigation.navigate('Premium');
+    return false;
+  };
+
+  const pickPdf = async () => {
+    if (!requirePremium()) return;
+    lastSource.current = 'pdf';
+    const res = await DocumentPicker.getDocumentAsync({ type: 'application/pdf', copyToCacheDirectory: true });
+    if (!res.canceled && res.assets?.length) processFile(res.assets[0].uri, 'application/pdf');
+  };
+
+  const pickImage = async (camera: boolean) => {
+    if (!requirePremium()) return;
+    lastSource.current = camera ? 'camera' : 'gallery';
     try {
-      const options: ImagePicker.ImagePickerOptions = {
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
-        allowsEditing: true,
-        quality: 1,
-      };
-
-      const result = useCamera
-        ? await ImagePicker.launchCameraAsync(options)
-        : await ImagePicker.launchImageLibraryAsync(options);
-
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        const uri = result.assets[0].uri;
-        const mimeType = uri.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
-        processFile(uri, mimeType);
+      if (camera) {
+        const perm = await ImagePicker.requestCameraPermissionsAsync();
+        if (!perm.granted) {
+          Alert.alert('Camera access is off', 'Allow camera access for Attenzex in your phone settings, or choose a photo from the gallery.');
+          return;
+        }
+      }
+      // 0.7 keeps phone photos well under the 5 MB limit while the timetable text stays sharp
+      const options: ImagePicker.ImagePickerOptions = { mediaTypes: ['images'], quality: 0.7 };
+      const res = camera ? await ImagePicker.launchCameraAsync(options) : await ImagePicker.launchImageLibraryAsync(options);
+      if (!res.canceled && res.assets?.length) {
+        const asset = res.assets[0];
+        const mime = asset.mimeType || (asset.uri.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg');
+        processFile(asset.uri, mime);
       }
     } catch (err) {
       console.log('Error picking image:', err);
     }
   };
 
-  const handleUploadPress = () => {
-    Alert.alert(
-      "Select Document Source",
-      "Choose how you want to upload your academic timetable:",
-      [
-        { text: "Upload PDF Timetable", onPress: pickDocument },
-        { text: "Choose from Gallery", onPress: () => pickImage(false) },
-        { text: "Capture with Camera", onPress: () => pickImage(true) },
-        { text: "Cancel", style: "cancel" }
-      ]
-    );
-  };
-
-  const handleSkip = () => {
+  const skip = () => {
     setFirstLaunch(false);
-    navigation.replace('Home');
+    navigation.reset({ index: 0, routes: [{ name: 'Main' }] });
   };
 
   if (loading) {
     return (
-      <View style={styles.fullscreenContainer}>
-        <StatusBar hidden />
-        <VideoView
-          style={StyleSheet.absoluteFillObject}
-          player={player}
-          nativeControls={false}
-          allowsFullscreen={false}
-          contentFit="contain"
-        />
-        <View style={styles.overlayContainer}>
-          <Text style={styles.fullscreenLoadingText}>{loadingText}</Text>
+      <Screen>
+        <View style={styles.loading} accessible accessibilityLabel="Reading your timetable. This can take up to a minute." accessibilityLiveRegion="polite">
+          <T v="heading">Reading your timetable</T>
+          <T v="body" color={colors.inkSoft} style={{ marginTop: 6 }}>
+            This can take up to a minute. You'll check every period before anything is saved.
+          </T>
+          <Surface style={styles.skeleton}>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <View key={i} style={[styles.skelRow, i < 4 && styles.rule]}>
+                <Skeleton width={40} height={12} />
+                <View style={{ flex: 1, gap: 8 }}>
+                  <Skeleton width={i % 2 ? '55%' : '75%'} height={16} />
+                  <Skeleton width="35%" height={12} />
+                </View>
+              </View>
+            ))}
+          </Surface>
         </View>
-      </View>
+      </Screen>
     );
   }
 
-
-  const insets = useSafeAreaInsets();
+  const options = [
+    { label: 'Take a photo', detail: 'Photograph the printed timetable', icon: Camera, premium: true, onPress: () => pickImage(true) },
+    { label: 'Choose from gallery', detail: 'A screenshot or a saved photo', icon: ImageIcon, premium: true, onPress: () => pickImage(false) },
+    { label: 'Upload PDF', detail: 'The timetable file from your college', icon: FileText, premium: true, onPress: pickPdf },
+    { label: 'Type it in', detail: 'Add each period yourself. Free.', icon: Keyboard, premium: false, onPress: typeItIn },
+  ];
 
   return (
-    <SafeAreaView style={styles.safeContainer} edges={['top', 'left', 'right']}>
-      <StatusBar barStyle="light-content" backgroundColor="transparent" translucent />
+    <Screen edges={['top', 'left', 'right', 'bottom']}>
+      <TopBar onBack={navigation.canGoBack() ? () => navigation.goBack() : undefined} />
+      <ScrollView contentContainerStyle={styles.content}>
+        <T v="heading" accessibilityRole="header">Add your timetable</T>
+        <T v="body" color={colors.inkSoft} style={{ marginTop: 6 }}>
+          {section
+            ? `Attenzex picks out section ${section}'s classes from your college timetable. You check every period before it's saved.`
+            : "Attenzex picks out your classes from your college timetable. You check every period before it's saved."}
+        </T>
 
-      {/* Top App Bar */}
-      <View style={styles.topAppBar}>
-        <View style={styles.headerProfile}>
-          {navigation.canGoBack() && (
-            <TouchableOpacity
-              style={styles.backButton}
-              onPress={() => navigation.goBack()}
-              activeOpacity={0.7}
+        <Surface style={{ marginTop: 24 }}>
+          {options.map((o, i) => (
+            <Pressable
+              key={o.label}
+              onPress={o.onPress}
+              style={({ pressed }) => [styles.option, i < options.length - 1 && styles.rule, pressed && { backgroundColor: colors.canvas }]}
+              accessibilityRole="button"
+              accessibilityLabel={`${o.label}. ${o.detail}${o.premium && !isPremium ? ' Needs Premium.' : ''}`}
             >
-              <ChevronLeft color={AppTheme.colors.primary} size={22} />
-            </TouchableOpacity>
-          )}
-          <View style={styles.avatarBorder}>
-            <View style={styles.avatarInner}>
-              <Text style={styles.avatarText}>
-                {(userProfile?.userName || 'ST').substring(0, 2).toUpperCase()}
-              </Text>
-            </View>
-          </View>
-          <Text style={styles.headerTitle}>WELCOME, {userProfile?.userName?.toUpperCase() || 'STUDENT'}</Text>
+              <o.icon color={colors.ink} size={22} strokeWidth={1.75} />
+              <View style={{ flex: 1 }}>
+                <T v="bodyStrong">{o.label}</T>
+                <T v="small" color={colors.inkSoft}>{o.detail}</T>
+              </View>
+              {o.premium && !isPremium ? (
+                <View style={styles.premiumChip}>
+                  <T v="small">Premium</T>
+                </View>
+              ) : (
+                <ChevronRight color={colors.inkSoft} size={20} strokeWidth={1.75} />
+              )}
+            </Pressable>
+          ))}
+        </Surface>
+      </ScrollView>
+      {subjects.length === 0 && (
+        <View style={styles.footer}>
+          <Button label="Skip for now" variant="plain" onPress={skip} />
         </View>
-        <HelpCircle color={AppTheme.colors.textSecondary} size={20} />
-      </View>
-
-      <View style={[styles.container, { paddingBottom: Math.max(insets.bottom, 24) }]}>
-        {/* Sync Timetable Hero Section */}
-        <View style={styles.heroSection}>
-          <View style={styles.statusRow}>
-            <View style={styles.pulseDot} />
-            <Text style={styles.statusText}>Let's Get Started</Text>
-          </View>
-          <Text style={styles.title}>Upload Timetable</Text>
-          <Text style={styles.subtitle}>
-            Upload the PDF or image of your timetable to get started.
-          </Text>
-        </View>
-
-        {/* Central Drop Zone */}
-        <TouchableOpacity style={styles.dropZone} onPress={handleUploadPress} activeOpacity={0.8}>
-          <View style={styles.iconContainer}>
-            <Camera color={AppTheme.colors.primary} size={36} />
-          </View>
-          <Text style={styles.dropZoneTitle}>Tap to upload Timetable Image</Text>
-          <Text style={styles.dropZoneSubtitle}>Supports JPG, PNG or PDF (Max 10MB)</Text>
-
-          {/* Decorative Scan Line */}
-          <View style={styles.scanLine} />
-        </TouchableOpacity>
-
-        {/* Actions Row */}
-        <View style={styles.actionButtonGroup}>
-          {subjects.length > 0 && (
-            <TouchableOpacity
-              style={styles.manageButton}
-              onPress={() => navigation.navigate('Confirmation', { parsedSubjects: subjects })}
-              activeOpacity={0.8}
-            >
-              <Text style={styles.manageButtonText}>Manage Current Timetable</Text>
-            </TouchableOpacity>
-          )}
-
-          <TouchableOpacity
-            style={styles.manualButton}
-            onPress={() => navigation.navigate('Confirmation', { parsedSubjects: [] })}
-            activeOpacity={0.8}
-          >
-            <Text style={styles.manualButtonText}>Manual Configuration</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity style={styles.skipButton} onPress={handleSkip} activeOpacity={0.6}>
-            <Text style={styles.skipButtonText}>Skip for now</Text>
-          </TouchableOpacity>
-        </View>
-
-
-      </View>
-    </SafeAreaView>
+      )}
+    </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  safeContainer: { flex: 1, backgroundColor: AppTheme.colors.background },
-  centerContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: AppTheme.colors.background },
-  loadingText: { ...AppTheme.typography.h3, textAlign: 'center', marginTop: 24, color: AppTheme.colors.textPrimary, lineHeight: 24 },
-  fullscreenContainer: { flex: 1, backgroundColor: '#000000' },
-  overlayContainer: { position: 'absolute', bottom: 80, left: 20, right: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.6)', padding: 16, borderRadius: AppTheme.borderRadius.md, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)' },
-  fullscreenLoadingText: { ...AppTheme.typography.h3, color: '#ffffff', textAlign: 'center', fontSize: 16, lineHeight: 24, fontWeight: '700' },
-
-  topAppBar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: AppTheme.spacing.md, paddingTop: 16, paddingBottom: 10, backgroundColor: AppTheme.colors.background },
-  headerProfile: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  backButton: {
-    marginRight: 4,
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: 'rgba(255, 255, 255, 0.03)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  avatarBorder: { width: 36, height: 36, borderRadius: 18, borderWidth: 1, borderColor: AppTheme.colors.primary + '30', padding: 2 },
-  avatarInner: { width: '100%', height: '100%', borderRadius: 16, backgroundColor: AppTheme.colors.surfaceLowest, justifyContent: 'center', alignItems: 'center' },
-  avatarText: { color: AppTheme.colors.primary, fontWeight: '700', fontSize: 12 },
-  headerTitle: { ...AppTheme.typography.label, fontSize: 14, color: AppTheme.colors.primary, letterSpacing: 1 },
-
-  container: { flex: 1, padding: AppTheme.spacing.lg, justifyContent: 'space-between', alignItems: 'center' },
-
-  heroSection: { alignItems: 'center', marginTop: 10, gap: 8 },
-  statusRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  pulseDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: AppTheme.colors.primary, shadowColor: AppTheme.colors.primary, shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.8, shadowRadius: 4, elevation: 4 },
-  statusText: { ...AppTheme.typography.label, fontSize: 10, color: AppTheme.colors.primary, letterSpacing: 1.5 },
-  title: { ...AppTheme.typography.display, fontSize: 32, color: AppTheme.colors.textPrimary, textTransform: 'uppercase', letterSpacing: -0.5 },
-  subtitle: { ...AppTheme.typography.body, textAlign: 'center', color: AppTheme.colors.textSecondary, lineHeight: 22, maxWidth: 340 },
-
-  dropZone: { width: '100%', minHeight: 280, backgroundColor: 'rgba(255, 255, 255, 0.02)', borderWidth: 1.5, borderColor: AppTheme.colors.primary, borderStyle: 'dashed', borderRadius: AppTheme.borderRadius.lg, justifyContent: 'center', alignItems: 'center', padding: AppTheme.spacing.xl, position: 'relative', overflow: 'hidden' },
-  iconContainer: { width: 80, height: 80, borderRadius: AppTheme.borderRadius.md, backgroundColor: 'rgba(255, 255, 255, 0.03)', borderWidth: 1, borderColor: 'rgba(255, 255, 255, 0.08)', justifyContent: 'center', alignItems: 'center', marginBottom: 20 },
-  dropZoneTitle: { ...AppTheme.typography.h3, fontSize: 18, color: AppTheme.colors.textPrimary, textAlign: 'center', marginBottom: 6 },
-  dropZoneSubtitle: { ...AppTheme.typography.caption, fontSize: 13, color: AppTheme.colors.textSecondary },
-
-  scanLine: { position: 'absolute', top: 0, left: 0, right: 0, height: 2, backgroundColor: AppTheme.colors.primary, opacity: 0.3 },
-
-  actionButtonGroup: { width: '100%', alignItems: 'center', gap: 10, marginTop: 12 },
-  manageButton: { width: '100%', backgroundColor: AppTheme.colors.primary, paddingVertical: 14, borderRadius: AppTheme.borderRadius.md, alignItems: 'center', justifyContent: 'center', shadowColor: AppTheme.colors.primary, shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.2, shadowRadius: 8, elevation: 4 },
-  manageButtonText: { color: AppTheme.colors.onPrimary, fontSize: 13, fontWeight: '800', letterSpacing: 1, textTransform: 'uppercase' },
-  manualButton: { width: '100%', backgroundColor: 'rgba(255, 255, 255, 0.02)', borderWidth: 1, borderColor: 'rgba(255, 255, 255, 0.08)', paddingVertical: 14, borderRadius: AppTheme.borderRadius.md, alignItems: 'center', justifyContent: 'center' },
-  manualButtonText: { color: AppTheme.colors.textPrimary, fontSize: 13, fontWeight: '800', letterSpacing: 1, textTransform: 'uppercase' },
-  skipButton: { padding: 8, marginTop: 4 },
-  skipButtonText: { ...AppTheme.typography.label, fontSize: 10, color: AppTheme.colors.textSecondary, letterSpacing: 2 },
-
-  footer: { width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end', borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.03)', paddingTop: 16 },
-  telemetryGroup: { gap: 6 },
-  telemetryLabel: { ...AppTheme.typography.label, fontSize: 8, color: AppTheme.colors.textSecondary, letterSpacing: 2 },
-  telemetryRow: { flexDirection: 'row', gap: 12 },
-  telemetryItem: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  telemetryText: { fontSize: 8, fontWeight: '700', color: AppTheme.colors.textPrimary },
-  sessionGroup: { alignItems: 'flex-end' },
-  sessionIdText: { fontSize: 9, fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', color: AppTheme.colors.textSecondary }
+  content: { paddingHorizontal: GUTTER, paddingBottom: 24 },
+  loading: { flex: 1, paddingHorizontal: GUTTER, paddingTop: 56 },
+  skeleton: { marginTop: 28 },
+  skelRow: { flexDirection: 'row', gap: 12, padding: 16 },
+  option: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 16, paddingHorizontal: 16, minHeight: 72 },
+  rule: { borderBottomWidth: 1, borderBottomColor: colors.mist },
+  premiumChip: { borderWidth: 1.5, borderColor: colors.lineStrong, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 2 },
+  footer: { alignItems: 'center', paddingBottom: 8 },
 });

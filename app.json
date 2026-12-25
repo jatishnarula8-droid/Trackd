@@ -1,44 +1,52 @@
 {
   "expo": {
-    "name": "AttendanceAppRN",
+    "name": "Attenzex",
     "slug": "AttendanceAppRN",
+    "scheme": "attenzex",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
-    "userInterfaceStyle": "dark",
-    "newArchEnabled": true,
-    "splash": {
-      "image": "./assets/splash-icon.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#ffffff"
-    },
-    "androidNavigationBar": {
-      "barStyle": "light-content",
-      "backgroundColor": "#00000000"
-    },
+    "icon": "./assets/app-icon.png",
+    "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true
     },
     "android": {
       "adaptiveIcon": {
-        "foregroundImage": "./assets/adaptive-icon.png",
+        "foregroundImage": "./assets/app-icon.png",
         "backgroundColor": "#ffffff"
       },
-      "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
-      "package": "com.anonymous.AttendanceAppRN"
+      "package": "com.jatishnarula8.attenzex"
     },
     "web": {
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
       "expo-video",
-      "@react-native-community/datetimepicker"
+      "@react-native-community/datetimepicker",
+      "expo-font",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "resizeMode": "contain",
+          "backgroundColor": "#ffffff",
+          "imageWidth": 200
+        }
+      ],
+      [
+        "expo-navigation-bar",
+        {
+          "style": "light"
+        }
+      ],
+      "expo-status-bar"
     ],
     "extra": {
       "eas": {
         "projectId": "3ff1fc0f-f7f5-4100-b0ec-403b3702eb99"
       }
-    }
+    },
+    "owner": "jatishnarula"
   }
 }
