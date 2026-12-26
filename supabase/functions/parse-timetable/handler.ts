@@ -10,10 +10,14 @@ import {
   MAX_FILE_BYTES,
   parseTimetable,
   redact,
+  isBusy,
 } from '../_shared/timetable.ts'
 
 export const SCANS_PER_DAY = 3
 export const SCANS_PER_SEMESTER = 15
+
+/** Gemini (and Groq) are full: a crowd, or the daily cap in Google Cloud. The scan isn't counted. */
+export const BUSY_MESSAGE = 'Lots of students are scanning right now. Try again in a few minutes, or type your timetable in.'
 
 export interface ParseDeps {
   getUserId(token: string): Promise<string | null>
@@ -22,6 +26,8 @@ export interface ParseDeps {
   geminiKey?: string
   groqKey?: string
   fetchFn?: typeof fetch
+  /** Waits between busy retries (tests pass a no-op) */
+  sleep?: (ms: number) => Promise<void>
   now?: () => Date
   log?: (msg: string) => void
 }
@@ -91,6 +97,7 @@ export async function handleParse(req: Request, deps: ParseDeps): Promise<Respon
         groqKey: deps.groqKey,
         fetchFn: deps.fetchFn,
         log,
+        sleep: deps.sleep,
       })
       if (subjects.length === 0) await deps.usage.remove(slot.id)
       else await deps.usage.markOk(slot.id)
@@ -98,6 +105,7 @@ export async function handleParse(req: Request, deps: ParseDeps): Promise<Respon
     } catch (e) {
       await deps.usage.remove(slot.id).catch((err) => log(`parse-timetable: could not release usage row: ${err}`))
       log(`parse-timetable: ${(e as Error)?.message ?? e}`)
+      if (isBusy(e)) return fail(503, 'busy', BUSY_MESSAGE)
       return fail(502, 'parse_failed', "Couldn't read that timetable.")
     }
   } catch (e) {

@@ -3,6 +3,7 @@ import { Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Camera, ChevronRight, FileText, Image as ImageIcon, Keyboard } from 'lucide-react-native';
@@ -11,6 +12,27 @@ import { Button, Screen, Skeleton, Surface, T, TopBar } from '../ui';
 import { FunctionError, MAX_TIMETABLE_BYTES, parseTimetable } from '../services/functions';
 import { selectHasPremium, useAppStore } from '../store';
 import { RootStackParamList } from '../../App';
+
+/** Longest side of a photo sent for reading. Timetable text stays sharp; upload and reading get faster and cheaper. */
+const MAX_PHOTO_SIDE = 2000;
+
+/** Shrinks a photo to MAX_PHOTO_SIDE and re-saves it as JPEG. Returns null if that fails, so the original is used. */
+async function shrinkPhoto(uri: string, width?: number, height?: number) {
+  try {
+    const context = ImageManipulator.manipulate(uri);
+    if (width && height && Math.max(width, height) > MAX_PHOTO_SIDE) {
+      context.resize(width >= height ? { width: MAX_PHOTO_SIDE } : { height: MAX_PHOTO_SIDE });
+    }
+    const image = await context.renderAsync();
+    const saved = await image.saveAsync({ compress: 0.7, format: SaveFormat.JPEG });
+    context.release();
+    image.release();
+    return { uri: saved.uri, mimeType: 'image/jpeg' };
+  } catch (e) {
+    console.log('Could not shrink photo, sending the original:', e);
+    return null;
+  }
+}
 
 export function ImportScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
@@ -72,6 +94,12 @@ export function ImportScreen() {
           { text: 'Type it in', onPress: typeItIn },
           { text: 'Close', style: 'cancel' },
         ]);
+      } else if (code === 'busy') {
+        // Nothing wrong with the photo: offer the same file again, not a retake
+        Alert.alert('Scanning is busy', e.message, [
+          { text: 'Type it in', onPress: typeItIn },
+          { text: 'Try again', onPress: () => processFile(uri, mimeType) },
+        ]);
       } else if (code === 'too_large' || code === 'unsupported_type' || code === 'offline' || code === 'not_configured') {
         offerRetry("Couldn't read that timetable", e.message);
       } else {
@@ -108,13 +136,15 @@ export function ImportScreen() {
           return;
         }
       }
-      // 0.7 keeps phone photos well under the 5 MB limit while the timetable text stays sharp
-      const options: ImagePicker.ImagePickerOptions = { mediaTypes: ['images'], quality: 0.7 };
+      // Shrunk to MAX_PHOTO_SIDE below; 0.8 here keeps the fallback (original photo) under 5 MB too
+      const options: ImagePicker.ImagePickerOptions = { mediaTypes: ['images'], quality: 0.8 };
       const res = camera ? await ImagePicker.launchCameraAsync(options) : await ImagePicker.launchImageLibraryAsync(options);
       if (!res.canceled && res.assets?.length) {
         const asset = res.assets[0];
         const mime = asset.mimeType || (asset.uri.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg');
-        processFile(asset.uri, mime);
+        setLoading(true);
+        const small = await shrinkPhoto(asset.uri, asset.width, asset.height);
+        processFile(small?.uri ?? asset.uri, small?.mimeType ?? mime);
       }
     } catch (err) {
       console.log('Error picking image:', err);

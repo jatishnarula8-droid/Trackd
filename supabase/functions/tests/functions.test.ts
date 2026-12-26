@@ -7,7 +7,7 @@ import { CHECKS_PER_HOUR, handleCheckCoupon, type CouponDeps } from '../check-co
 import { supabaseUsageStore, type UsageKind, type UsageStatus, type UsageStore } from '../_shared/usage.ts'
 import { amountInPaise, discountOf } from '../_shared/pricing.ts'
 import { addMonths, premiumWindow } from '../_shared/premium.ts'
-import { MAX_FILE_BYTES, parseJsonResponse } from '../_shared/timetable.ts'
+import { isBusy, MAX_FILE_BYTES, parseJsonResponse, parseTimetable } from '../_shared/timetable.ts'
 
 // ---------------------------------------------------------------- fakes
 
@@ -55,14 +55,20 @@ const SUBJECTS = [
 ]
 
 type Call = { url: string; headers: Headers; body: string }
-/** Answers like Gemini/Groq would. `plan` maps provider -> status (200 = success with SUBJECTS). */
-function fakeProviders(plan: { gemini?: number; groq?: number; empty?: boolean; leakKeys?: boolean }) {
+/**
+ * Answers like Gemini/Groq would. `plan` maps provider -> status (200 = success with SUBJECTS).
+ * A list gives one status per call, the last repeating: [503, 200] = busy once, then fine.
+ */
+type Plan = number | number[]
+function fakeProviders(plan: { gemini?: Plan; groq?: Plan; empty?: boolean; leakKeys?: boolean }) {
   const calls: Call[] = []
+  const seen = { gemini: 0, groq: 0 }
+  const pick = (p: Plan | undefined, n: number) => (Array.isArray(p) ? p[Math.min(n, p.length - 1)] : p) ?? 200
   const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
     calls.push({ url, headers: new Headers(init?.headers), body: String(init?.body ?? '') })
     const isGemini = url.includes('googleapis')
-    const status = (isGemini ? plan.gemini : plan.groq) ?? 200
+    const status = isGemini ? pick(plan.gemini, seen.gemini++) : pick(plan.groq, seen.groq++)
     if (status !== 200) {
       // Providers sometimes echo request details; make sure we never pass them on
       const echo = plan.leakKeys ? ` key=${GEMINI_KEY} auth=${GROQ_KEY}` : ''
@@ -89,7 +95,8 @@ function parseRequest(body: Record<string, unknown> = { file: PNG_B64, mimeType:
 function parseDeps(over: Partial<ParseDeps> & { clock?: Clock; profile?: { is_premium: boolean | null; premium_until: string | null } | null } = {}) {
   const clock = over.clock ?? new Clock()
   const logs: string[] = []
-  const deps: ParseDeps & { logs: string[]; usage: MemoryUsage } = {
+  const sleeps: number[] = []
+  const deps: ParseDeps & { logs: string[]; sleeps: number[]; usage: MemoryUsage } = {
     getUserId: (t) => Promise.resolve(t === 'good' ? 'user-1' : null),
     getProfile: () =>
       Promise.resolve(over.profile !== undefined ? over.profile : { is_premium: true, premium_until: '2027-05-01T00:00:00Z' }),
@@ -99,9 +106,14 @@ function parseDeps(over: Partial<ParseDeps> & { clock?: Clock; profile?: { is_pr
     fetchFn: fakeProviders({}).fetchFn,
     now: clock.now,
     log: (m) => logs.push(m),
+    sleep: (ms) => {
+      sleeps.push(ms)
+      return Promise.resolve()
+    },
     logs,
+    sleeps,
     ...over,
-  } as ParseDeps & { logs: string[]; usage: MemoryUsage }
+  } as ParseDeps & { logs: string[]; sleeps: number[]; usage: MemoryUsage }
   return deps
 }
 
@@ -171,13 +183,19 @@ Deno.test('parse: a scan that finds nothing does not count', async () => {
   assertEquals(deps.usage.rows.length, 0)
 })
 
-Deno.test('parse: falls back to Groq only on quota/blocked errors (429, 403), as before', async () => {
-  for (const status of [429, 403]) {
+const who = (calls: Call[]) => calls.map((c) => (c.url.includes('groq') ? 'groq' : 'gemini'))
+
+Deno.test('parse: falls back to Groq on busy/quota/blocked errors (429, 503, 403)', async () => {
+  for (const [status, expected] of [
+    [429, ['gemini', 'gemini', 'gemini', 'groq']], // busy: two retries first
+    [503, ['gemini', 'gemini', 'gemini', 'groq']],
+    [403, ['gemini', 'groq']], // blocked key: retrying won't help
+  ] as const) {
     const providers = fakeProviders({ gemini: status })
     const res = await handleParse(parseRequest(), parseDeps({ fetchFn: providers.fetchFn }))
     assertEquals(res.status, 200, `gemini ${status}`)
-    assertEquals(providers.calls.map((c) => (c.url.includes('groq') ? 'groq' : 'gemini')), ['gemini', 'groq'])
-    assertEquals(providers.calls[1].headers.get('authorization'), `Bearer ${GROQ_KEY}`)
+    assertEquals(who(providers.calls), [...expected])
+    assertEquals(providers.calls.at(-1)!.headers.get('authorization'), `Bearer ${GROQ_KEY}`)
     assertEquals((await body(res)).subjects.length, 2) // Groq's { subjects: [...] } wrapper unwrapped
   }
   // A plain server error does not fall back
@@ -190,7 +208,7 @@ Deno.test('parse: falls back to Groq only on quota/blocked errors (429, 403), as
 })
 
 Deno.test('parse: keys never appear in responses or logs, even when a provider echoes them', async () => {
-  const deps = parseDeps({ fetchFn: fakeProviders({ gemini: 429, groq: 500, leakKeys: true }).fetchFn })
+  const deps = parseDeps({ fetchFn: fakeProviders({ gemini: 403, groq: 500, leakKeys: true }).fetchFn })
   const res = await handleParse(parseRequest(), deps)
   const text = await res.text()
   assertEquals(res.status, 502)
@@ -199,6 +217,48 @@ Deno.test('parse: keys never appear in responses or logs, even when a provider e
     assert(!deps.logs.join('\n').includes(key), 'logs leak a key')
   }
   assert(deps.logs.some((l) => l.includes('[redacted]')), 'the echoed keys were redacted, not dropped silently')
+})
+
+Deno.test('parse: a busy Gemini is retried after a short random wait, and the scan then succeeds', async () => {
+  const providers = fakeProviders({ gemini: [503, 200] })
+  const deps = parseDeps({ fetchFn: providers.fetchFn })
+  const res = await handleParse(parseRequest(), deps)
+  assertEquals(res.status, 200)
+  assertEquals(who(providers.calls), ['gemini', 'gemini'])
+  assertEquals(deps.sleeps.length, 1)
+  assert(deps.sleeps[0] >= 2000 && deps.sleeps[0] < 3000, `waited ${deps.sleeps[0]} ms`)
+  assertEquals(deps.usage.rows.map((r) => r.status), ['ok'], 'a scan that succeeds on retry counts once')
+})
+
+Deno.test('parse: everything busy gives a clear "busy" answer, and the scan does not count', async () => {
+  for (const [label, over] of [
+    ['no Groq key', { groqKey: undefined }],
+    ['Groq busy too', {}],
+    ['Groq broken', {}],
+  ] as const) {
+    const groq = label === 'Groq busy too' ? 429 : 500
+    const providers = fakeProviders({ gemini: 429, groq })
+    const deps = parseDeps({ fetchFn: providers.fetchFn, ...over })
+    const res = await handleParse(parseRequest(), deps)
+    const b = await body(res)
+    assertEquals([res.status, b.code], [503, 'busy'], label)
+    assertStringIncludes(b.error, 'Try again in a few minutes')
+    assertEquals(deps.sleeps.length, 2, `${label}: two retries`)
+    assertEquals(deps.usage.rows.length, 0, `${label}: not counted`)
+  }
+})
+
+Deno.test('parse: no busy retries once 60 seconds have passed', async () => {
+  const providers = fakeProviders({ gemini: 429 })
+  let t = 0
+  const sleeps: number[] = []
+  const err = await parseTimetable({
+    base64: PNG_B64, mimeType: 'image/png', section: 'A2', geminiKey: GEMINI_KEY, fetchFn: providers.fetchFn,
+    nowMs: () => (t += 61_000), // every clock read is a minute later
+    sleep: (ms) => (sleeps.push(ms), Promise.resolve()),
+  }).catch((e) => e)
+  assert(isBusy(err))
+  assertEquals([providers.calls.length, sleeps.length], [1, 0])
 })
 
 Deno.test('parse: no keys configured gives a clear 503', async () => {

@@ -98,12 +98,35 @@ export interface ParseOptions {
   groqKey?: string
   fetchFn?: typeof fetch
   log?: (msg: string) => void
+  /** Waits between retries. Tests pass a no-op so they don't actually wait. */
+  sleep?: (ms: number) => Promise<void>
+  /** Clock for the retry deadline. */
+  nowMs?: () => number
 }
 
-/** Gemini first; Groq only when Gemini is out of quota or blocked (the app's original rule). */
+/** Waits before each Gemini retry when it's busy. Random jitter is added so a crowd doesn't retry in step. */
+export const BUSY_RETRY_DELAYS_MS = [2_000, 5_000]
+const RETRY_JITTER_MS = 1_000
+/** No retries after this long, so the whole request stays inside Supabase's time limit. */
+const RETRY_DEADLINE_MS = 60_000
+
+/** Over its rate limit (429) or overloaded (503): worth waiting and trying again, not the photo's fault. */
+export function isBusy(e: unknown): boolean {
+  return e instanceof ProviderError && (e.status === 429 || e.status === 503)
+}
+
+const asProviderError = (provider: 'gemini' | 'groq', e: unknown) =>
+  e instanceof ProviderError ? e : new ProviderError(provider, null, String((e as Error)?.message ?? e))
+
+/**
+ * Gemini first, retried twice when busy. Then Groq when Gemini is busy, out of quota or blocked
+ * (the app's original rule, plus 503 overload). Throws a ProviderError; check isBusy() on it.
+ */
 export async function parseTimetable(opts: ParseOptions): Promise<ParsedSubject[]> {
   const prompt = buildPrompt(opts.section)
   const fetchFn = opts.fetchFn ?? fetch
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+  const nowMs = opts.nowMs ?? Date.now
   const log = (m: string) => opts.log?.(redact(m, [opts.geminiKey, opts.groqKey]))
 
   if (!opts.geminiKey) {
@@ -111,25 +134,36 @@ export async function parseTimetable(opts: ParseOptions): Promise<ParsedSubject[
     return await callGroq(opts.base64, opts.mimeType, opts.groqKey, prompt, fetchFn)
   }
 
-  try {
-    return await callGemini(opts.base64, opts.mimeType, opts.geminiKey, prompt, fetchFn)
-  } catch (e) {
-    const err = e instanceof ProviderError ? e : new ProviderError('gemini', null, String((e as Error)?.message ?? e))
-    log(`${err.message}: ${err.detail.slice(0, 300)}`)
-    const quotaOrBlocked =
-      err.status === 429 ||
-      err.status === 403 ||
-      err.detail.includes('PERMISSION_DENIED') ||
-      err.detail.includes('API_KEY_SERVICE_BLOCKED')
-    if (!quotaOrBlocked || !opts.groqKey) throw err
-    log('falling back to groq')
+  const started = nowMs()
+  let err: ProviderError
+  for (let attempt = 0; ; attempt++) {
     try {
-      return await callGroq(opts.base64, opts.mimeType, opts.groqKey, prompt, fetchFn)
-    } catch (e2) {
-      const err2 = e2 instanceof ProviderError ? e2 : new ProviderError('groq', null, String((e2 as Error)?.message ?? e2))
-      log(`${err2.message}: ${err2.detail.slice(0, 300)}`)
-      throw err2
+      return await callGemini(opts.base64, opts.mimeType, opts.geminiKey, prompt, fetchFn)
+    } catch (e) {
+      err = asProviderError('gemini', e)
+      log(`${err.message}: ${err.detail.slice(0, 300)}`)
+      const canRetry = isBusy(err) && attempt < BUSY_RETRY_DELAYS_MS.length && nowMs() - started < RETRY_DEADLINE_MS
+      if (!canRetry) break
+      const wait = BUSY_RETRY_DELAYS_MS[attempt] + Math.floor(Math.random() * RETRY_JITTER_MS)
+      log(`gemini busy, retrying in ${wait} ms`)
+      await sleep(wait)
     }
+  }
+
+  const fallBack =
+    isBusy(err) ||
+    err.status === 403 ||
+    err.detail.includes('PERMISSION_DENIED') ||
+    err.detail.includes('API_KEY_SERVICE_BLOCKED')
+  if (!fallBack || !opts.groqKey) throw err
+  log('falling back to groq')
+  try {
+    return await callGroq(opts.base64, opts.mimeType, opts.groqKey, prompt, fetchFn)
+  } catch (e2) {
+    const err2 = asProviderError('groq', e2)
+    log(`${err2.message}: ${err2.detail.slice(0, 300)}`)
+    // Gemini was busy, so nothing has judged the photo yet: report busy, not "couldn't read"
+    throw isBusy(err) ? err : err2
   }
 }
 
