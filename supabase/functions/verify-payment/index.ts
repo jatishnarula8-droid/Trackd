@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { grantPremium } from '../_shared/premium.ts'
+import { grantScans, productOf, scansFor } from '../_shared/scans.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -92,14 +93,20 @@ serve(async (req) => {
       return json({ success: false, error: 'This payment does not belong to your account.' }, 403)
     }
 
-    // Premium runs one semester from when the order was created. Basing it on the order (not on
+    // What was bought comes from the order we created, not from the app. The order id is the credit
+    // reference, so sending the same payment again adds nothing.
+    const product = productOf(order.notes.product)
+
+    // Premium (old installs) runs one semester from when the order was created. Basing it on the order (not on
     // "now") means replaying this request with the same payment can't push the end date further.
     const orderCreatedAt = typeof order.created_at === 'number' ? new Date(order.created_at * 1000) : new Date()
-    let premiumUntil: string
+    let premiumUntil: string | undefined
+    let scansAdded: number
     try {
-      premiumUntil = await grantPremium(supabase, user.id, 'Paid', orderCreatedAt)
+      if (product === 'premium') premiumUntil = await grantPremium(supabase, user.id, 'Paid', orderCreatedAt)
+      scansAdded = await grantScans(supabase, user.id, scansFor(product), `order:${razorpay_order_id}`)
     } catch (e: any) {
-      console.error("Failed to update profile table on database:", e)
+      console.error("Failed to credit a verified payment:", e)
       throw new Error('Payment verified, but database update failed: ' + e.message)
     }
 
@@ -115,8 +122,8 @@ serve(async (req) => {
       }
     }
 
-    console.log(`Successfully updated premium status for user: ${user.id}`)
-    return json({ success: true, premiumUntil })
+    console.log(`Credited ${scansAdded} scans (${product}) for user: ${user.id}`)
+    return json({ success: true, premiumUntil, scansAdded })
 
   } catch (error: any) {
     console.error("Verification function error:", error)

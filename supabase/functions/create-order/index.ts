@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { grantPremium } from '../_shared/premium.ts'
 import { amountInPaise, discountOf } from '../_shared/pricing.ts'
+import { grantScans, priceKey, productOf, scansFor } from '../_shared/scans.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -39,10 +40,12 @@ serve(async (req) => {
       return json({ error: 'Unauthorized: Invalid token or session' }, 401)
     }
 
-    // Read optional couponCode from request body
+    // Read the product and optional couponCode from the request body
     let couponCode: string | undefined = undefined
+    let product = productOf(undefined)
     try {
       const body = await req.json()
+      product = productOf(body?.product)
       if (typeof body?.couponCode === 'string' && body.couponCode.trim()) {
         couponCode = body.couponCode.trim().toUpperCase()
       }
@@ -54,16 +57,16 @@ serve(async (req) => {
     const { data: priceData, error: priceError } = await supabase
       .from('app_settings')
       .select('value')
-      .eq('key', 'premium_price')
+      .eq('key', priceKey(product))
       .single()
 
     if (priceError || !priceData) {
-      throw new Error('Failed to retrieve premium price setting.')
+      throw new Error('Failed to retrieve the price setting.')
     }
 
     const baseAmountInInr = parseFloat(priceData.value)
     if (!Number.isFinite(baseAmountInInr) || baseAmountInInr < 0) {
-      throw new Error('Premium price setting is invalid.')
+      throw new Error('The price setting is invalid.')
     }
 
     let discountPercent = 0
@@ -97,7 +100,8 @@ serve(async (req) => {
 
     // 2. Fully discounted: no payment needed, unlock directly on the server.
     if (amount <= 0) {
-      const premiumUntil = await grantPremium(supabase, user.id, 'Code', new Date())
+      const premiumUntil = product === 'premium' ? await grantPremium(supabase, user.id, 'Code', new Date()) : undefined
+      const scansAdded = await grantScans(supabase, user.id, scansFor(product), couponCode ? `coupon:${couponCode}` : 'free')
 
       if (couponCode) {
         const { error: redemptionError } = await supabase
@@ -108,7 +112,7 @@ serve(async (req) => {
         }
       }
 
-      return json({ unlocked: true, premiumUntil })
+      return json({ unlocked: true, premiumUntil, scansAdded })
     }
 
     // 3. Create Order in Razorpay via REST call
@@ -126,6 +130,7 @@ serve(async (req) => {
         notes: {
           user_id: user.id,
           coupon_code: couponCode ?? '',
+          product,
         },
       })
     })

@@ -12,23 +12,6 @@ export function addMonths(from: Date, months: number): Date {
   return d
 }
 
-export type PremiumWindow = { active: false } | { active: true; since: Date; until: Date | null }
-
-/**
- * Whether a profile's Premium is live right now, and when its current semester began.
- * No end date recorded (older accounts) counts as active, matching the app; the semester is then
- * taken as the last 5 months.
- */
-export function premiumWindow(
-  profile: { is_premium?: boolean | null; premium_until?: string | null } | null,
-  now = new Date(),
-): PremiumWindow {
-  if (!profile?.is_premium) return { active: false }
-  const until = profile.premium_until ? new Date(profile.premium_until) : null
-  if (until && (Number.isNaN(until.getTime()) || until <= now)) return { active: false }
-  return { active: true, since: addMonths(until ?? now, -PREMIUM_MONTHS), until }
-}
-
 /**
  * Turns Premium on until `startsAt` + 5 months. Never shortens a later end date the user
  * already has. The result depends only on `startsAt`, so calling this twice for the same

@@ -1,5 +1,6 @@
 import { bearerToken, corsHeaders, fail, json, readJsonBody } from '../_shared/http.ts'
 import { amountInPaise, discountOf } from '../_shared/pricing.ts'
+import { type Product, productOf } from '../_shared/scans.ts'
 import { reserve, type UsageStore } from '../_shared/usage.ts'
 
 export const CHECKS_PER_HOUR = 10
@@ -10,14 +11,14 @@ export interface CouponDeps {
   /** The coupon's discount_percent, or undefined if there's no such code */
   findCoupon(code: string): Promise<{ discount_percent: number | null } | undefined>
   hasUsed(userId: string, code: string): Promise<boolean>
-  getBasePrice(): Promise<number>
+  getBasePrice(product: Product): Promise<number>
   usage: UsageStore
   now?: () => Date
   log?: (msg: string) => void
 }
 
 /**
- * POST { code } -> 200 { valid: false, error } or { valid: true, code, discountPercent, basePrice, price, free }
+ * POST { code, product? } -> 200 { valid: false, error } or { valid: true, code, discountPercent, basePrice, price, free }
  * Prices are in rupees and match what create-order will charge. Unknown and already-used codes get the
  * same answer, so the response doesn't reveal which codes exist.
  */
@@ -58,7 +59,7 @@ export async function handleCheckCoupon(req: Request, deps: CouponDeps): Promise
     const coupon = await deps.findCoupon(code)
     if (!coupon || (await deps.hasUsed(userId, code))) return json({ valid: false, error: INVALID })
 
-    const basePrice = await deps.getBasePrice()
+    const basePrice = await deps.getBasePrice(productOf(read.body.product))
     const discountPercent = discountOf(coupon.discount_percent)
     const paise = amountInPaise(basePrice, discountPercent)
     return json({ valid: true, code, discountPercent, basePrice, price: paise / 100, free: paise === 0 })

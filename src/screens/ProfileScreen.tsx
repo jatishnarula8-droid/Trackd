@@ -3,7 +3,7 @@ import { Alert, Platform, ScrollView, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import DateTimePicker from '@react-native-community/datetimepicker';
-import { formatPremiumDate, selectHasPremium, useAppStore } from '../store';
+import { scansText, useAppStore } from '../store';
 import { supabase } from '../services/supabase';
 import { checkIsAdmin } from '../services/admin';
 import { getReminderConfig, saveReminderConfig } from '../services/notifications';
@@ -15,8 +15,7 @@ export function ProfileScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const userProfile = useAppStore((s) => s.userProfile);
   const subjects = useAppStore((s) => s.subjects);
-  const isPremium = useAppStore(selectHasPremium);
-  const premiumUntil = useAppStore((s) => s.premiumUntil);
+  const scansLeft = useAppStore((s) => s.scansLeft);
   const wipeAllData = useAppStore((s) => s.wipeAllData);
   const clearForSignOut = useAppStore((s) => s.clearForSignOut);
 
@@ -41,7 +40,6 @@ export function ProfileScreen() {
   const details = [userProfile?.branch, section && `section ${section}`].filter(Boolean).join(', ');
 
   const addTimetableAgain = () => {
-    if (!isPremium) return navigation.navigate('Premium');
     if (subjects.length === 0) return navigation.navigate('Import', { importMode: 'overwrite' });
     Alert.alert('Add timetable again', 'What should happen to your current timetable?', [
       { text: 'Cancel', style: 'cancel' },
@@ -106,14 +104,6 @@ export function ProfileScreen() {
       ]
     );
 
-  const premiumDetail = isPremium
-    ? premiumUntil
-      ? `Active until ${formatPremiumDate(premiumUntil)}`
-      : 'Active'
-    : premiumUntil
-      ? `Ended ${formatPremiumDate(premiumUntil)}`
-      : 'Add your timetable from a photo or PDF';
-
   return (
     <Screen>
       <PageTitle title="Profile" subtitle={email || undefined} />
@@ -128,7 +118,7 @@ export function ProfileScreen() {
             detail={courseCount ? `${courseCount} ${courseCount === 1 ? 'course' : 'courses'}` : 'Not added yet'}
             onPress={() => navigation.navigate('Timetable', subjects.length ? {} : { parsedSubjects: [] })}
           />
-          <Row title="Add timetable again" detail={isPremium ? 'From a photo or PDF' : 'Needs Premium'} onPress={addTimetableAgain} last />
+          <Row title="Add timetable again" detail="From a photo or PDF, or type it in" onPress={addTimetableAgain} last />
         </Group>
 
         <Group title="Reminder" footer="A daily notification to mark your classes.">
@@ -142,8 +132,8 @@ export function ProfileScreen() {
         )}
         {pickerOpen && Platform.OS === 'ios' && <Button label="Done" variant="plain" onPress={() => setPickerOpen(false)} />}
 
-        <Group title="Premium">
-          <Row title="Attenzex Premium" detail={premiumDetail} onPress={() => navigation.navigate('Premium')} last />
+        <Group title="Scans">
+          <Row title="Timetable scans" detail={scansLeft === null ? 'Add your timetable from a photo or PDF' : scansText(scansLeft)} onPress={() => navigation.navigate('Scans')} last />
         </Group>
 
         {isAdmin && (

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
@@ -10,7 +10,7 @@ import { Camera, ChevronRight, FileText, Image as ImageIcon, Keyboard } from 'lu
 import { colors, GUTTER, radius } from '../theme';
 import { Button, Screen, Skeleton, Surface, T, TopBar } from '../ui';
 import { FunctionError, MAX_TIMETABLE_BYTES, parseTimetable } from '../services/functions';
-import { selectHasPremium, useAppStore } from '../store';
+import { scansText, useAppStore } from '../store';
 import { RootStackParamList } from '../../App';
 
 /** Longest side of a photo sent for reading. Timetable text stays sharp; upload and reading get faster and cheaper. */
@@ -39,11 +39,16 @@ export function ImportScreen() {
   const route = useRoute<any>();
   const userProfile = useAppStore((s) => s.userProfile);
   const subjects = useAppStore((s) => s.subjects);
-  const isPremium = useAppStore(selectHasPremium);
+  const scansLeft = useAppStore((s) => s.scansLeft);
+  const refreshScans = useAppStore((s) => s.refreshScans);
   const setFirstLaunch = useAppStore((s) => s.setFirstLaunch);
   const [loading, setLoading] = useState(false);
   // A ref, not state: processFile reads it in the same tick the picker sets it
   const lastSource = useRef<'camera' | 'gallery' | 'pdf'>('camera');
+
+  useEffect(() => {
+    refreshScans();
+  }, []);
 
   const importMode = route.params?.importMode || 'overwrite';
   const section = userProfile?.section && userProfile.section !== 'N.A.' ? userProfile.section : null;
@@ -73,6 +78,7 @@ export function ImportScreen() {
         return;
       }
       const parsed = await parseTimetable(base64, mimeType, section || 'N.A.');
+      refreshScans();
       setLoading(false);
       if (parsed.length === 0) {
         offerRetry(
@@ -85,11 +91,11 @@ export function ImportScreen() {
     } catch (e: any) {
       setLoading(false);
       const code = e instanceof FunctionError ? e.code : 'unknown';
-      if (code === 'premium_required') {
-        // The server is the judge: Premium may have ended since the app last checked
-        useAppStore.getState().loadFromServer();
-        navigation.navigate('Premium');
-      } else if (code === 'limit_day' || code === 'limit_semester') {
+      if (code === 'no_scans') {
+        // The server is the judge: scans may have been used on another phone
+        refreshScans();
+        navigation.navigate('Scans');
+      } else if (code === 'limit_day') {
         Alert.alert('Scan limit reached', e.message, [
           { text: 'Type it in', onPress: typeItIn },
           { text: 'Close', style: 'cancel' },
@@ -112,21 +118,22 @@ export function ImportScreen() {
     }
   };
 
-  const requirePremium = () => {
-    if (isPremium) return true;
-    navigation.navigate('Premium');
+  /** Opens the scans screen when the balance is known to be 0. Unknown (offline) goes ahead: the server decides. */
+  const requireScans = () => {
+    if (scansLeft !== 0) return true;
+    navigation.navigate('Scans');
     return false;
   };
 
   const pickPdf = async () => {
-    if (!requirePremium()) return;
+    if (!requireScans()) return;
     lastSource.current = 'pdf';
     const res = await DocumentPicker.getDocumentAsync({ type: 'application/pdf', copyToCacheDirectory: true });
     if (!res.canceled && res.assets?.length) processFile(res.assets[0].uri, 'application/pdf');
   };
 
   const pickImage = async (camera: boolean) => {
-    if (!requirePremium()) return;
+    if (!requireScans()) return;
     lastSource.current = camera ? 'camera' : 'gallery';
     try {
       if (camera) {
@@ -181,10 +188,10 @@ export function ImportScreen() {
   }
 
   const options = [
-    { label: 'Take a photo', detail: 'Photograph the printed timetable', icon: Camera, premium: true, onPress: () => pickImage(true) },
-    { label: 'Choose from gallery', detail: 'A screenshot or a saved photo', icon: ImageIcon, premium: true, onPress: () => pickImage(false) },
-    { label: 'Upload PDF', detail: 'The timetable file from your college', icon: FileText, premium: true, onPress: pickPdf },
-    { label: 'Type it in', detail: 'Add each period yourself. Free.', icon: Keyboard, premium: false, onPress: typeItIn },
+    { label: 'Take a photo', detail: 'Photograph the printed timetable', icon: Camera, scan: true, onPress: () => pickImage(true) },
+    { label: 'Choose from gallery', detail: 'A screenshot or a saved photo', icon: ImageIcon, scan: true, onPress: () => pickImage(false) },
+    { label: 'Upload PDF', detail: 'The timetable file from your college', icon: FileText, scan: true, onPress: pickPdf },
+    { label: 'Type it in', detail: 'Add each period yourself. Free.', icon: Keyboard, scan: false, onPress: typeItIn },
   ];
 
   return (
@@ -205,16 +212,16 @@ export function ImportScreen() {
               onPress={o.onPress}
               style={({ pressed }) => [styles.option, i < options.length - 1 && styles.rule, pressed && { backgroundColor: colors.canvas }]}
               accessibilityRole="button"
-              accessibilityLabel={`${o.label}. ${o.detail}${o.premium && !isPremium ? ' Needs Premium.' : ''}`}
+              accessibilityLabel={`${o.label}. ${o.detail}${o.scan && scansLeft === 0 ? ' No scans left.' : ''}`}
             >
               <o.icon color={colors.ink} size={22} strokeWidth={1.75} />
               <View style={{ flex: 1 }}>
                 <T v="bodyStrong">{o.label}</T>
                 <T v="small" color={colors.inkSoft}>{o.detail}</T>
               </View>
-              {o.premium && !isPremium ? (
-                <View style={styles.premiumChip}>
-                  <T v="small">Premium</T>
+              {o.scan && scansLeft === 0 ? (
+                <View style={styles.chip}>
+                  <T v="small">Get scans</T>
                 </View>
               ) : (
                 <ChevronRight color={colors.inkSoft} size={20} strokeWidth={1.75} />
@@ -222,6 +229,11 @@ export function ImportScreen() {
             </Pressable>
           ))}
         </Surface>
+        {scansLeft !== null && scansLeft > 0 && (
+          <T v="small" color={colors.inkSoft} style={{ marginTop: 12, marginLeft: 4 }}>
+            {scansText(scansLeft)}. A photo or PDF only uses one if classes are found.
+          </T>
+        )}
       </ScrollView>
       {subjects.length === 0 && (
         <View style={styles.footer}>
@@ -239,6 +251,6 @@ const styles = StyleSheet.create({
   skelRow: { flexDirection: 'row', gap: 12, padding: 16 },
   option: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 16, paddingHorizontal: 16, minHeight: 72 },
   rule: { borderBottomWidth: 1, borderBottomColor: colors.mist },
-  premiumChip: { borderWidth: 1.5, borderColor: colors.lineStrong, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 2 },
+  chip: { borderWidth: 1.5, borderColor: colors.lineStrong, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 2 },
   footer: { alignItems: 'center', paddingBottom: 8 },
 });

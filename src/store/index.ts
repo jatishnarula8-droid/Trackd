@@ -28,16 +28,15 @@ export interface MarkInput {
 
 interface AppState {
   isFirstLaunch: boolean;
-  /** The server's is_premium flag. Use selectHasPremium, which also checks the end date. */
-  isPremium: boolean;
-  /** When Premium ends (ISO). null = no end date recorded. */
-  premiumUntil: string | null;
+  /** Timetable scans left, as last reported by the server. null = not known yet. */
+  scansLeft: number | null;
   userProfile: UserProfile | null;
   subjects: Subject[];
   attendanceRecords: AttendanceRecord[];
 
   setFirstLaunch: (val: boolean) => void;
-  setPremium: (val: boolean, until?: string | null) => void;
+  /** Asks the server for the scan balance. Keeps the last known one if offline. */
+  refreshScans: () => Promise<void>;
   setUserProfile: (profile: UserProfile) => void;
   setSubjects: (subjects: Subject[], syncToDB?: boolean) => void;
   updateSubject: (updated: Subject) => void;
@@ -48,7 +47,7 @@ interface AppState {
   loadFromServer: () => Promise<boolean>;
   /** Clears local state AND the signed-in user's subjects/attendance in Supabase. */
   wipeAllData: () => Promise<void>;
-  /** Clears all per-user local state, including premium status, on sign-out. */
+  /** Clears all per-user local state, including the scan balance, on sign-out. */
   clearForSignOut: () => void;
 }
 
@@ -99,22 +98,10 @@ async function deleteRecordRemote(id: string) {
   if (error) console.error('Error deleting attendance record in DB:', error);
 }
 
-/** Premium lasts one semester (5 months); it's active while the end date is in the future. */
-export const PREMIUM_MONTHS = 5;
+/** Scans in one pack. The server decides what a payment adds; this is only for the wording. */
+export const SCANS_PER_PACK = 5;
 
-export function premiumActive(isPremium: boolean, premiumUntil: string | null, now = Date.now()): boolean {
-  if (!isPremium) return false;
-  if (!premiumUntil) return true; // older accounts with no end date recorded
-  const end = Date.parse(premiumUntil);
-  return Number.isNaN(end) || end > now;
-}
-
-export const selectHasPremium = (s: { isPremium: boolean; premiumUntil: string | null }) =>
-  premiumActive(s.isPremium, s.premiumUntil);
-
-/** "14 May 2027" */
-export const formatPremiumDate = (iso: string) =>
-  new Date(iso).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' });
+export const scansText = (n: number) => `${n} ${n === 1 ? 'scan' : 'scans'} left`;
 
 const newId = () => `${Date.now()}${Math.random().toString().slice(2, 10)}`;
 
@@ -122,14 +109,16 @@ export const useAppStore = create<AppState>()(
   persist(
     (set, get) => ({
       isFirstLaunch: true,
-      isPremium: false,
-      premiumUntil: null,
+      scansLeft: null,
       userProfile: null,
       subjects: [],
       attendanceRecords: [],
 
       setFirstLaunch: (val) => set({ isFirstLaunch: val }),
-      setPremium: (val, until = null) => set({ isPremium: val, premiumUntil: until }),
+      refreshScans: async () => {
+        const { data, error } = await supabase.rpc('scans_left');
+        if (!error && typeof data === 'number') set({ scansLeft: data });
+      },
       setUserProfile: (profile) => set({ userProfile: profile }),
 
       setSubjects: (subjects, syncToDB = false) => {
@@ -198,10 +187,10 @@ export const useAppStore = create<AppState>()(
             supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
             supabase.from('subjects').select('*').eq('user_id', userId),
             supabase.from('attendance_records').select('*').eq('user_id', userId),
+            get().refreshScans(),
           ]);
           const profile = profileRes.data;
           if (profile) {
-            set({ isPremium: !!profile.is_premium, premiumUntil: profile.premium_until ?? null });
             if (profile.name) {
               set({
                 userProfile: {
@@ -262,7 +251,7 @@ export const useAppStore = create<AppState>()(
       },
 
       clearForSignOut: () =>
-        set({ isFirstLaunch: true, isPremium: false, premiumUntil: null, userProfile: null, subjects: [], attendanceRecords: [] }),
+        set({ isFirstLaunch: true, scansLeft: null, userProfile: null, subjects: [], attendanceRecords: [] }),
     }),
     {
       name: 'attendance-storage',

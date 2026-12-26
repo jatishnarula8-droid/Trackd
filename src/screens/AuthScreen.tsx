@@ -15,7 +15,6 @@ type Mode = 'signin' | 'signup' | 'forgot' | 'reset';
 export function AuthScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const setUserProfile = useAppStore((s) => s.setUserProfile);
-  const setPremium = useAppStore((s) => s.setPremium);
   const loadFromServer = useAppStore((s) => s.loadFromServer);
 
   const [mode, setMode] = useState<Mode>('signin');
@@ -56,7 +55,7 @@ export function AuthScreen() {
   }, []);
 
   const proceed = async () => {
-    setPremium(false);
+    useAppStore.setState({ scansLeft: null }); // never show the previous account's balance
     await loadFromServer();
     const p = useAppStore.getState().userProfile;
     navigation.reset({ index: 0, routes: [{ name: p?.userName && p.branch && p.section ? 'Main' : 'Onboarding' }] });

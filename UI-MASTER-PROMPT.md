@@ -290,7 +290,7 @@ Mobile has no hover state, so states are **default, pressed, selected, disabled,
 | target | threshold, goal, criteria |
 | skip | bunk, miss |
 | timetable | schedule, routine |
-| Premium | Pro, Plus |
+| scan | credit, token |
 
 **Each action keeps its verb through the flow:**
 
@@ -441,7 +441,7 @@ Design every screen in each of these states:
   - *Choose from gallery*
   - *Upload PDF*
   - *Type it in*
-- **Premium:** the first three show a small "Premium" chip. Tapping one without Premium opens the Premium screen.
+- **Scans:** with none left, the first three show a small "Get scans" chip and open the Timetable scans screen. Otherwise the balance shows under the rows: "3 scans left".
 - **Skip:** a plain *Skip for now* at the bottom.
 - **While reading:** the screen becomes a skeleton of the week grid with the reading string from section 9.
 
@@ -480,24 +480,23 @@ Design every screen in each of these states:
   - name, college, semester
   - *Edit timetable*, *Add timetable again*
   - reminder switch, with its time ("Remind me at 17:30 if classes are unmarked")
-  - Premium status: "Active until 14 May 2027", or "Ended 14 May 2027"
+  - Timetable scans, with the balance ("3 scans left")
   - *Admin* (admins only)
 - **Bottom of screen:** *Sign out* (plain), then *Delete data* (destructive).
 
-**10. Premium**
-- **Heading:** "Attenzex Premium".
-- **Benefits:** three or four plain rows (e.g. "Add your timetable from a photo or PDF").
-- **Price:** "₹99 for one semester (5 months)".
+**10. Timetable scans**
+- **Heading:** "Timetable scans", with the balance under it.
+- **Benefits:** three or four plain rows (e.g. "Scans don't expire").
+- **Price:** "₹19 for 5 scans". Packs can be bought again at any time.
 - **Coupon:** a coupon field with an *Apply coupon* button. When a coupon applies, show the struck-through price next to the new one.
-- **Primary button:** *Pay ₹99*.
+- **Primary button:** *Pay ₹19*.
 - **Result:**
-  - success: "Premium is on until 14 May 2027." with a *Done* button
-  - ended: "Your Premium ended on 14 May 2027. Renew it for the new semester." above the price
+  - success: "5 scans added." with a *Done* button
   - failure: the payment strings from section 9
 
 **11. Admin**
 - **Coupons:** a list showing code, discount and uses ("12 of 50"); *New coupon* opens a sheet.
-- **Settings:** Premium price.
+- **Settings:** scan pack price.
 - **Style:** dense and functional: the same components, smaller row height (56), no answer panel.
 
 ---

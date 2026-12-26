@@ -129,6 +129,14 @@ Notes:
 - The end date counts from when the Razorpay order was created, so replaying a payment can't extend Premium.
 - Paying again while Premium is still on keeps the later of the two end dates; it doesn't add 5 more months. The app only offers payment once Premium has ended, so this shouldn't come up.
 
+## 7. Scan packs replace Premium (live since Dec 26)
+
+- The app sells **5 scans for ₹19**, as often as a student likes. Scans don't expire, and one is used only when classes are found.
+- This replaces the limits in section 4 (3 a day, 15 a semester). The only daily limit now is 15 tries per account, to stop unlimited free AI calls.
+- Accounts with Premium on Dec 26 (19 of them) got 15 scans each.
+- Old installs still sell Premium at `premium_price` and get 15 scans for it. The new app uses `scan_pack_price`, which you change on the Admin screen.
+- Migration: `supabase/migrations/20261226120000_scan_packs.sql`. It and all four functions are deployed.
+
 ## Checklist
 
 - [ ] Confirm both Razorpay secrets are set in Supabase
@@ -140,6 +148,8 @@ Notes:
 - [ ] Confirm `subjects`, `attendance_records`, `user_coupons` are limited to the owner
 - [ ] Rotate the Gemini, Groq and `AIzaSyC-a5…` keys
 - [x] Run `20261225120000_server_side_parsing.sql`, deploy all four functions (Dec 26). Groq secret still optional
+- [x] Scan packs: migration run and all four functions deployed (Dec 26)
+- [ ] Build the new app and test buying a pack, a coupon and a scan
 - [ ] Gemini on pay-as-you-go with a budget alert
 - [ ] Commit the audit fixes in the working tree
 - [ ] Add the `slot` column to `attendance_records`

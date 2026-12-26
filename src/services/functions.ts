@@ -35,11 +35,14 @@ export async function callFunction<T = any>(name: string, body: object): Promise
 /** Largest file the parse-timetable function accepts (it checks too). */
 export const MAX_TIMETABLE_BYTES = 5 * 1024 * 1024;
 
-/** Reads a timetable photo or PDF on the server. Premium, limits and the AI keys are all handled there. */
+/** Reads a timetable photo or PDF on the server. The scan balance, limits and the AI keys are all handled there. */
 export async function parseTimetable(base64: string, mimeType: string, section: string): Promise<Subject[]> {
   const { subjects } = await callFunction<{ subjects: Subject[] }>('parse-timetable', { file: base64, mimeType, section });
   return Array.isArray(subjects) ? subjects : [];
 }
+
+/** Tells the payment functions this is a scan pack; old installs send nothing and buy Premium. */
+const SCAN_PACK = 'scan_pack';
 
 export interface CouponCheck {
   valid: boolean;
@@ -49,8 +52,40 @@ export interface CouponCheck {
   basePrice?: number;
   /** What the student will pay, in rupees */
   price?: number;
-  /** 100% off: create-order turns Premium on without payment */
+  /** 100% off: create-order adds the scans without payment */
   free?: boolean;
 }
 
-export const checkCoupon = (code: string) => callFunction<CouponCheck>('check-coupon', { code });
+export const checkCoupon = (code: string) => callFunction<CouponCheck>('check-coupon', { code, product: SCAN_PACK });
+
+export interface ScanOrder {
+  /** Set when a 100% coupon added the scans without payment */
+  unlocked?: boolean;
+  orderId?: string;
+  amount?: number;
+}
+
+export const createScanOrder = (couponCode?: string) =>
+  callFunction<ScanOrder>('create-order', { product: SCAN_PACK, couponCode });
+
+export interface PaymentProof {
+  razorpay_payment_id: string;
+  razorpay_order_id: string;
+  razorpay_signature: string;
+}
+
+/**
+ * Confirms a finished payment so its scans are added. The money has already been taken, so a dropped
+ * connection is retried; the server credits each order once however often this is sent.
+ */
+export async function confirmPayment(proof: PaymentProof): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await callFunction('verify-payment', proof);
+      return;
+    } catch (e) {
+      if (attempt >= 2) throw e;
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+}

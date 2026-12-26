@@ -1,6 +1,5 @@
 import { bearerToken, corsHeaders, fail, json, readJsonBody } from '../_shared/http.ts'
-import { premiumWindow } from '../_shared/premium.ts'
-import { type Limit, reserve, type UsageStore } from '../_shared/usage.ts'
+import { reserve, type UsageStore } from '../_shared/usage.ts'
 import {
   ALLOWED_MIME_TYPES,
   base64Bytes,
@@ -13,15 +12,18 @@ import {
   isBusy,
 } from '../_shared/timetable.ts'
 
-export const SCANS_PER_DAY = 3
-export const SCANS_PER_SEMESTER = 15
+/** Tries per account in 24 hours, whether or not they find anything. Stops unlimited free AI calls. */
+export const ATTEMPTS_PER_DAY = 15
+
+export const NO_SCANS_MESSAGE = 'You have no scans left. Get more, or type your timetable in for free.'
 
 /** Gemini (and Groq) are full: a crowd, or the daily cap in Google Cloud. The scan isn't counted. */
 export const BUSY_MESSAGE = 'Lots of students are scanning right now. Try again in a few minutes, or type your timetable in.'
 
 export interface ParseDeps {
   getUserId(token: string): Promise<string | null>
-  getProfile(userId: string): Promise<{ is_premium: boolean | null; premium_until: string | null } | null>
+  /** Every scan ever added to the account. What's used is counted from `usage`. */
+  getTotalScans(userId: string): Promise<number>
   usage: UsageStore
   geminiKey?: string
   groqKey?: string
@@ -34,8 +36,8 @@ export interface ParseDeps {
 
 /**
  * POST { file: base64, mimeType, section } -> 200 { subjects: [...] }
- * Errors are { code, error }: unauthorized, premium_required, bad_request, unsupported_type,
- * too_large, limit_day, limit_semester, parse_failed, not_configured, server_error.
+ * Errors are { code, error }: unauthorized, no_scans, bad_request, unsupported_type,
+ * too_large, limit_day, busy, parse_failed, not_configured, server_error.
  */
 export async function handleParse(req: Request, deps: ParseDeps): Promise<Response> {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
@@ -50,9 +52,9 @@ export async function handleParse(req: Request, deps: ParseDeps): Promise<Respon
     const userId = await deps.getUserId(bearerToken(req))
     if (!userId) return fail(401, 'unauthorized', 'Sign in again to continue.')
 
-    // 2. Premium, checked here rather than trusted from the app
-    const premium = premiumWindow(await deps.getProfile(userId), now)
-    if (!premium.active) return fail(403, 'premium_required', 'Reading a timetable from a photo or PDF needs Premium.')
+    // 2. Has this account ever had scans? Cheap check before reading the upload.
+    const totalScans = await deps.getTotalScans(userId)
+    if (totalScans <= 0) return fail(402, 'no_scans', NO_SCANS_MESSAGE)
 
     // 3. The file
     const read = await readJsonBody(req, MAX_BODY_BYTES)
@@ -69,23 +71,37 @@ export async function handleParse(req: Request, deps: ParseDeps): Promise<Respon
       return fail(503, 'not_configured', "Reading timetables isn't available right now. Type your timetable in instead.")
     }
 
-    // 4. Limits. Failed or empty scans are given back below, so only successful scans count.
-    const limits: Limit[] = [
-      {
-        since: new Date(now.getTime() - 24 * 60 * 60 * 1000),
-        max: SCANS_PER_DAY,
-        code: 'limit_day',
-        message: `You've used today's ${SCANS_PER_DAY} scans. Try again tomorrow, or type your timetable in.`,
-      },
-      {
-        since: premium.since,
-        max: SCANS_PER_SEMESTER,
-        code: 'limit_semester',
-        message: `You've used all ${SCANS_PER_SEMESTER} scans for this Premium semester. You can still type your timetable in.`,
-      },
-    ]
-    const slot = await reserve(deps.usage, userId, 'parse', limits, 'pending', now)
-    if (!slot.ok) return fail(429, slot.code, slot.message)
+    // 4. Take one scan. Failed or empty scans are given back below, so only successful scans count.
+    const slot = await reserve(
+      deps.usage,
+      userId,
+      'parse',
+      [{ since: new Date(0), max: totalScans, code: 'no_scans', message: NO_SCANS_MESSAGE }],
+      'pending',
+      now,
+    )
+    if (!slot.ok) return fail(402, slot.code, slot.message)
+
+    // Every attempt costs an AI call even when it finds nothing, so attempts have their own cap.
+    const attempt = await reserve(
+      deps.usage,
+      userId,
+      'parse_attempt',
+      [
+        {
+          since: new Date(now.getTime() - 24 * 60 * 60 * 1000),
+          max: ATTEMPTS_PER_DAY,
+          code: 'limit_day',
+          message: "That's too many tries for one day. Try again tomorrow, or type your timetable in.",
+        },
+      ],
+      'ok',
+      now,
+    )
+    if (!attempt.ok) {
+      await deps.usage.remove(slot.id)
+      return fail(429, attempt.code, attempt.message)
+    }
 
     // 5. Read the timetable
     try {
@@ -105,7 +121,11 @@ export async function handleParse(req: Request, deps: ParseDeps): Promise<Respon
     } catch (e) {
       await deps.usage.remove(slot.id).catch((err) => log(`parse-timetable: could not release usage row: ${err}`))
       log(`parse-timetable: ${(e as Error)?.message ?? e}`)
-      if (isBusy(e)) return fail(503, 'busy', BUSY_MESSAGE)
+      if (isBusy(e)) {
+        // Our side was full, so it isn't one of their tries either
+        await deps.usage.remove(attempt.id).catch((err) => log(`parse-timetable: could not release attempt row: ${err}`))
+        return fail(503, 'busy', BUSY_MESSAGE)
+      }
       return fail(502, 'parse_failed', "Couldn't read that timetable.")
     }
   } catch (e) {

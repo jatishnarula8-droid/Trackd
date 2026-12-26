@@ -1,6 +1,6 @@
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2'
 
-export type UsageKind = 'parse' | 'coupon_check'
+export type UsageKind = 'parse' | 'parse_attempt' | 'coupon_check'
 export type UsageStatus = 'pending' | 'ok'
 
 /** Rows in public.ai_usage. Kept behind an interface so the limit logic can be tested without a database. */

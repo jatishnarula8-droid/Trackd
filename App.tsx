@@ -23,7 +23,7 @@ import { TodayScreen } from './src/screens/TodayScreen';
 import { CoursesScreen } from './src/screens/CoursesScreen';
 import { CalendarScreen } from './src/screens/CalendarScreen';
 import { ProfileScreen } from './src/screens/ProfileScreen';
-import { PremiumScreen } from './src/screens/PremiumScreen';
+import { ScansScreen } from './src/screens/ScansScreen';
 import { AdminScreen } from './src/screens/AdminScreen';
 import { colors, fonts, liftShadow } from './src/theme';
 import { ToastHost } from './src/ui';
@@ -47,7 +47,7 @@ export type RootStackParamList = {
   Main: NavigatorScreenParams<TabParamList> | undefined;
   Import: { importMode?: 'merge' | 'overwrite' } | undefined;
   Timetable: { parsedSubjects?: Subject[]; importMode?: 'merge' | 'overwrite'; isFreshImport?: boolean } | undefined;
-  Premium: undefined;
+  Scans: undefined;
   Admin: undefined;
 };
 
@@ -132,7 +132,7 @@ export default function App() {
           <Stack.Screen name="Main" component={MainTabs} />
           <Stack.Screen name="Import" component={ImportScreen} />
           <Stack.Screen name="Timetable" component={TimetableScreen} />
-          <Stack.Screen name="Premium" component={PremiumScreen} />
+          <Stack.Screen name="Scans" component={ScansScreen} />
           <Stack.Screen name="Admin" component={AdminScreen} />
         </Stack.Navigator>
       </NavigationContainer>

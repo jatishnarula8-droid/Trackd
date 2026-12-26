@@ -1,12 +1,13 @@
 // Run: npx deno test supabase/functions/tests/
 // Uses in-memory stand-ins for the database and for Gemini/Groq, so no keys or network are needed.
-import { assert, assertEquals, assertStringIncludes } from 'jsr:@std/assert@1'
+import { assert, assertEquals, assertRejects, assertStringIncludes } from 'jsr:@std/assert@1'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { handleParse, type ParseDeps, SCANS_PER_DAY, SCANS_PER_SEMESTER } from '../parse-timetable/handler.ts'
+import { ATTEMPTS_PER_DAY, handleParse, type ParseDeps } from '../parse-timetable/handler.ts'
 import { CHECKS_PER_HOUR, handleCheckCoupon, type CouponDeps } from '../check-coupon/handler.ts'
 import { supabaseUsageStore, type UsageKind, type UsageStatus, type UsageStore } from '../_shared/usage.ts'
 import { amountInPaise, discountOf } from '../_shared/pricing.ts'
-import { addMonths, premiumWindow } from '../_shared/premium.ts'
+import { addMonths } from '../_shared/premium.ts'
+import { grantScans, priceKey, productOf, SCANS_PER_PACK, scansFor } from '../_shared/scans.ts'
 import { isBusy, MAX_FILE_BYTES, parseJsonResponse, parseTimetable } from '../_shared/timetable.ts'
 
 // ---------------------------------------------------------------- fakes
@@ -26,6 +27,10 @@ class MemoryUsage implements UsageStore {
   rows: { id: number; userId: string; kind: UsageKind; status: UsageStatus; created: Date }[] = []
   private next = 1
   constructor(private clock: Clock) {}
+  /** Scans used, without the attempt log */
+  get scans() {
+    return this.rows.filter((r) => r.kind === 'parse')
+  }
   insert(userId: string, kind: UsageKind, status: UsageStatus) {
     const id = this.next++
     this.rows.push({ id, userId, kind, status, created: this.clock.now() })
@@ -92,14 +97,13 @@ function parseRequest(body: Record<string, unknown> = { file: PNG_B64, mimeType:
   })
 }
 
-function parseDeps(over: Partial<ParseDeps> & { clock?: Clock; profile?: { is_premium: boolean | null; premium_until: string | null } | null } = {}) {
+function parseDeps(over: Partial<ParseDeps> & { clock?: Clock; total?: number } = {}) {
   const clock = over.clock ?? new Clock()
   const logs: string[] = []
   const sleeps: number[] = []
   const deps: ParseDeps & { logs: string[]; sleeps: number[]; usage: MemoryUsage } = {
     getUserId: (t) => Promise.resolve(t === 'good' ? 'user-1' : null),
-    getProfile: () =>
-      Promise.resolve(over.profile !== undefined ? over.profile : { is_premium: true, premium_until: '2027-05-01T00:00:00Z' }),
+    getTotalScans: () => Promise.resolve(over.total ?? 100),
     usage: new MemoryUsage(clock),
     geminiKey: GEMINI_KEY,
     groqKey: GROQ_KEY,
@@ -127,14 +131,11 @@ Deno.test('parse: refuses requests without a valid session', async () => {
   assertEquals((await body(res)).code, 'unauthorized')
 })
 
-Deno.test('parse: refuses non-Premium, expired Premium; allows Premium with no end date recorded', async () => {
-  for (const profile of [null, { is_premium: false, premium_until: null }, { is_premium: true, premium_until: '2027-01-01T00:00:00Z' }]) {
-    const res = await handleParse(parseRequest(), parseDeps({ profile }))
-    assertEquals(res.status, 403, JSON.stringify(profile))
-    assertEquals((await body(res)).code, 'premium_required')
-  }
-  const legacy = await handleParse(parseRequest(), parseDeps({ profile: { is_premium: true, premium_until: null } }))
-  assertEquals(legacy.status, 200)
+Deno.test('parse: an account with no scans is refused before any AI call', async () => {
+  const providers = fakeProviders({})
+  const res = await handleParse(parseRequest(), parseDeps({ total: 0, fetchFn: providers.fetchFn }))
+  assertEquals([res.status, (await body(res)).code], [402, 'no_scans'])
+  assertEquals(providers.calls.length, 0)
 })
 
 Deno.test('parse: validates file type, encoding and size', async () => {
@@ -172,7 +173,7 @@ Deno.test('parse: success returns the same subject format the app used before', 
   assertEquals(providers.calls[0].headers.get('x-goog-api-key'), GEMINI_KEY)
   assertStringIncludes(providers.calls[0].body, 'section: A2')
 
-  assertEquals(deps.usage.rows.map((r) => r.status), ['ok'])
+  assertEquals(deps.usage.scans.map((r) => r.status), ['ok'])
 })
 
 Deno.test('parse: a scan that finds nothing does not count', async () => {
@@ -180,7 +181,7 @@ Deno.test('parse: a scan that finds nothing does not count', async () => {
   const res = await handleParse(parseRequest(), deps)
   assertEquals(res.status, 200)
   assertEquals((await body(res)).subjects, [])
-  assertEquals(deps.usage.rows.length, 0)
+  assertEquals(deps.usage.scans.length, 0)
 })
 
 const who = (calls: Call[]) => calls.map((c) => (c.url.includes('groq') ? 'groq' : 'gemini'))
@@ -204,7 +205,7 @@ Deno.test('parse: falls back to Groq on busy/quota/blocked errors (429, 503, 403
   const res = await handleParse(parseRequest(), deps)
   assertEquals([res.status, (await body(res)).code], [502, 'parse_failed'])
   assertEquals(providers.calls.length, 1)
-  assertEquals(deps.usage.rows.length, 0, 'a failed scan does not count')
+  assertEquals(deps.usage.scans.length, 0, 'a failed scan does not count')
 })
 
 Deno.test('parse: keys never appear in responses or logs, even when a provider echoes them', async () => {
@@ -227,7 +228,7 @@ Deno.test('parse: a busy Gemini is retried after a short random wait, and the sc
   assertEquals(who(providers.calls), ['gemini', 'gemini'])
   assertEquals(deps.sleeps.length, 1)
   assert(deps.sleeps[0] >= 2000 && deps.sleeps[0] < 3000, `waited ${deps.sleeps[0]} ms`)
-  assertEquals(deps.usage.rows.map((r) => r.status), ['ok'], 'a scan that succeeds on retry counts once')
+  assertEquals(deps.usage.scans.map((r) => r.status), ['ok'], 'a scan that succeeds on retry counts once')
 })
 
 Deno.test('parse: everything busy gives a clear "busy" answer, and the scan does not count', async () => {
@@ -244,7 +245,7 @@ Deno.test('parse: everything busy gives a clear "busy" answer, and the scan does
     assertEquals([res.status, b.code], [503, 'busy'], label)
     assertStringIncludes(b.error, 'Try again in a few minutes')
     assertEquals(deps.sleeps.length, 2, `${label}: two retries`)
-    assertEquals(deps.usage.rows.length, 0, `${label}: not counted`)
+    assertEquals(deps.usage.rows.length, 0, `${label}: neither a scan nor a try is counted`)
   }
 })
 
@@ -266,40 +267,52 @@ Deno.test('parse: no keys configured gives a clear 503', async () => {
   assertEquals([res.status, (await body(res)).code], [503, 'not_configured'])
 })
 
-Deno.test(`parse: ${SCANS_PER_DAY} scans per day, rolling 24 hours`, async () => {
+Deno.test('parse: a pack of 5 gives 5 scans, all usable in one day; another pack gives 5 more', async () => {
+  let total = SCANS_PER_PACK
+  const deps = parseDeps()
+  deps.getTotalScans = () => Promise.resolve(total)
+  for (let i = 0; i < 5; i++) assertEquals((await handleParse(parseRequest(), deps)).status, 200, `scan ${i + 1}`)
+  const blocked = await handleParse(parseRequest(), deps)
+  assertEquals([blocked.status, (await body(blocked)).code], [402, 'no_scans'])
+  assertEquals(deps.usage.scans.length, 5, 'a refused request leaves no scan behind')
+  total += SCANS_PER_PACK
+  assertEquals((await handleParse(parseRequest(), deps)).status, 200)
+})
+
+Deno.test('parse: scans do not expire or come back', async () => {
   const clock = new Clock()
-  const deps = parseDeps({ clock })
-  for (let i = 0; i < SCANS_PER_DAY; i++) assertEquals((await handleParse(parseRequest(), deps)).status, 200)
+  const deps = parseDeps({ clock, total: 1 })
+  assertEquals((await handleParse(parseRequest(), deps)).status, 200)
+  clock.advance(400 * 24 * 60 * 60 * 1000)
+  assertEquals((await handleParse(parseRequest(), deps)).status, 402)
+})
+
+Deno.test(`parse: ${ATTEMPTS_PER_DAY} tries a day, even when nothing is found`, async () => {
+  const clock = new Clock()
+  const providers = fakeProviders({ empty: true })
+  const deps = parseDeps({ clock, fetchFn: providers.fetchFn })
+  for (let i = 0; i < ATTEMPTS_PER_DAY; i++) assertEquals((await handleParse(parseRequest(), deps)).status, 200)
   const blocked = await handleParse(parseRequest(), deps)
   assertEquals([blocked.status, (await body(blocked)).code], [429, 'limit_day'])
-  assertEquals(deps.usage.rows.length, SCANS_PER_DAY, 'a refused request leaves no row behind')
+  assertEquals(providers.calls.length, ATTEMPTS_PER_DAY, 'no AI call once refused')
+  assertEquals(deps.usage.scans.length, 0, 'no scans used')
   clock.advance(24 * 60 * 60 * 1000 + 1000)
   assertEquals((await handleParse(parseRequest(), deps)).status, 200)
 })
 
-Deno.test(`parse: ${SCANS_PER_SEMESTER} scans per Premium semester`, async () => {
-  const clock = new Clock()
-  const deps = parseDeps({ clock })
-  for (let i = 0; i < SCANS_PER_SEMESTER; i++) {
-    assertEquals((await handleParse(parseRequest(), deps)).status, 200, `scan ${i + 1}`)
-    if (i % SCANS_PER_DAY === SCANS_PER_DAY - 1) clock.advance(25 * 60 * 60 * 1000)
-  }
-  const blocked = await handleParse(parseRequest(), deps)
-  assertEquals([blocked.status, (await body(blocked)).code], [429, 'limit_semester'])
-})
-
 Deno.test('parse: a crashed run stops counting after 10 minutes; a running one counts', async () => {
   const clock = new Clock()
-  const deps = parseDeps({ clock })
-  for (let i = 0; i < SCANS_PER_DAY; i++) await deps.usage.insert('user-1', 'parse', 'pending')
-  assertEquals((await handleParse(parseRequest(), deps)).status, 429, 'in-flight scans count')
+  const deps = parseDeps({ clock, total: 1 })
+  await deps.usage.insert('user-1', 'parse', 'pending')
+  assertEquals((await handleParse(parseRequest(), deps)).status, 402, 'in-flight scans count')
   clock.advance(11 * 60 * 1000)
   assertEquals((await handleParse(parseRequest(), deps)).status, 200, 'stale pending rows are ignored')
 })
 
-Deno.test('parse: one user hitting the limit does not affect another', async () => {
-  const deps = parseDeps()
-  for (let i = 0; i < SCANS_PER_DAY; i++) await handleParse(parseRequest(), deps)
+Deno.test('parse: one user running out does not affect another', async () => {
+  const deps = parseDeps({ total: 1 })
+  await handleParse(parseRequest(), deps)
+  assertEquals((await handleParse(parseRequest(), deps)).status, 402)
   deps.getUserId = () => Promise.resolve('user-2')
   assertEquals((await handleParse(parseRequest(), deps)).status, 200)
 })
@@ -318,7 +331,7 @@ function couponDeps(clock = new Clock(), used: string[] = []) {
     getUserId: (t) => Promise.resolve(t === 'good' ? 'user-1' : null),
     findCoupon: (code) => Promise.resolve(COUPONS[code]),
     hasUsed: (_u, code) => Promise.resolve(used.includes(code)),
-    getBasePrice: () => Promise.resolve(25),
+    getBasePrice: (product) => Promise.resolve(product === 'scan_pack' ? 19 : 25),
     usage: new MemoryUsage(clock),
     now: clock.now,
     log: () => {},
@@ -340,6 +353,12 @@ Deno.test('coupon: valid codes return the price create-order will charge', async
   assertEquals((await body(await handleCheckCoupon(couponRequest('FREE'), deps))).free, true)
   assertEquals((await body(await handleCheckCoupon(couponRequest('TINY'), deps))).price, 1, 'Razorpay ₹1 minimum')
   assertEquals((await body(await handleCheckCoupon(couponRequest('EMPTY'), deps))).price, 25, 'empty discount = 0%, as before')
+})
+
+Deno.test('coupon: the app buying a scan pack is quoted the pack price', async () => {
+  const req = new Request('http://x', { method: 'POST', headers: { Authorization: 'Bearer good' }, body: JSON.stringify({ code: 'HALF', product: 'scan_pack' }) })
+  const b = await body(await handleCheckCoupon(req, couponDeps()))
+  assertEquals([b.basePrice, b.price], [19, 9.5])
 })
 
 Deno.test('coupon: unknown, used and malformed codes all get the same answer', async () => {
@@ -374,12 +393,25 @@ Deno.test('pricing: matches the original create-order arithmetic exactly', () =>
       assertEquals(amountInPaise(base, discountOf(raw)), original(base, raw), `base ${base} discount ${raw}`)
 })
 
-Deno.test('premium window: the semester is the 5 months before the end date', () => {
-  const now = new Date('2027-01-10T00:00:00Z')
-  const w = premiumWindow({ is_premium: true, premium_until: '2027-05-25T00:00:00Z' }, now)
-  assert(w.active)
-  assertEquals(w.active && w.since.toISOString(), '2026-12-25T00:00:00.000Z')
-  assertEquals(addMonths(new Date('2027-07-31T00:00:00Z'), -5).toISOString().slice(0, 10), '2027-02-28')
+Deno.test('premium (old installs): 5 calendar months, clamped to the month end', () => {
+  assertEquals(addMonths(new Date('2027-01-10T00:00:00Z'), 5).toISOString().slice(0, 10), '2027-06-10')
+  assertEquals(addMonths(new Date('2026-09-30T00:00:00Z'), 5).toISOString().slice(0, 10), '2027-02-28')
+})
+
+Deno.test('products: only an explicit scan pack is one; old installs send nothing and get Premium', () => {
+  assertEquals([productOf('scan_pack'), productOf(undefined), productOf('x')], ['scan_pack', 'premium', 'premium'])
+  assertEquals([scansFor('scan_pack'), scansFor('premium')], [5, 15])
+  assertEquals([priceKey('scan_pack'), priceKey('premium')], ['scan_pack_price', 'premium_price'])
+})
+
+Deno.test('grantScans: the same payment is credited once; other database errors are not hidden', async () => {
+  const client = (status: number, reply: unknown) =>
+    createClient('http://db.test', 'service-key', {
+      global: { fetch: (() => Promise.resolve(new Response(status === 201 ? null : JSON.stringify(reply), { status }))) as typeof fetch },
+    })
+  assertEquals(await grantScans(client(201, null), 'user-1', 5, 'order:1'), 5)
+  assertEquals(await grantScans(client(409, { code: '23505', message: 'duplicate key' }), 'user-1', 5, 'order:1'), 0)
+  await assertRejects(() => grantScans(client(403, { code: '42501', message: 'denied' }), 'user-1', 5, 'order:1'), Error, 'denied')
 })
 
 Deno.test('parser: lenient JSON fallback still works', () => {

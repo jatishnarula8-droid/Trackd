@@ -4,6 +4,7 @@ import { useNavigation } from '@react-navigation/native';
 import { Trash2 } from 'lucide-react-native';
 import { supabase } from '../services/supabase';
 import { checkIsAdmin } from '../services/admin';
+import { SCANS_PER_PACK } from '../store';
 import { colors, GUTTER, HIT } from '../theme';
 import { Button, Field, Screen, Sheet, showToast, Skeleton, Surface, T, TopBar } from '../ui';
 
@@ -42,7 +43,7 @@ export function AdminScreen() {
     supabase
       .from('app_settings')
       .select('value')
-      .eq('key', 'premium_price')
+      .eq('key', 'scan_pack_price')
       .maybeSingle()
       .then(({ data }) => data?.value && setPrice(data.value));
   }, []);
@@ -51,7 +52,7 @@ export function AdminScreen() {
     const p = price.trim();
     if (!p || isNaN(Number(p)) || Number(p) < 0) return Alert.alert('Enter a price in rupees');
     setSavingPrice(true);
-    const { error } = await supabase.from('app_settings').upsert({ key: 'premium_price', value: p });
+    const { error } = await supabase.from('app_settings').upsert({ key: 'scan_pack_price', value: p });
     setSavingPrice(false);
     if (error) Alert.alert("Couldn't save the price", error.message);
     else showToast(`Price saved: ₹${p}`);
@@ -74,7 +75,7 @@ export function AdminScreen() {
   };
 
   const removeCoupon = (c: Coupon) =>
-    Alert.alert(`Delete ${c.code}?`, 'People who already used it keep Premium.', [
+    Alert.alert(`Delete ${c.code}?`, 'People who already used it keep their scans.', [
       { text: 'Keep coupon', style: 'cancel' },
       {
         text: 'Delete coupon',
@@ -95,7 +96,7 @@ export function AdminScreen() {
       <TopBar title="Coupons and price" onBack={() => navigation.goBack()} />
       <ScrollView contentContainerStyle={{ paddingHorizontal: GUTTER, paddingBottom: 48 }} keyboardShouldPersistTaps="handled">
         <View style={styles.inline}>
-          <Field label="Premium price (₹ per semester)" value={price} onChangeText={setPrice} keyboardType="decimal-pad" style={{ flex: 1 }} />
+          <Field label={`Scan pack price (₹ for ${SCANS_PER_PACK} scans)`} value={price} onChangeText={setPrice} keyboardType="decimal-pad" style={{ flex: 1 }} />
           <Button label="Save price" variant="secondary" onPress={savePrice} loading={savingPrice} style={styles.inlineBtn} />
         </View>
 
@@ -141,7 +142,7 @@ export function AdminScreen() {
           onChangeText={setDiscount}
           keyboardType="number-pad"
           maxLength={3}
-          hint="100% turns Premium on without payment. Each account can use a coupon once."
+          hint={`100% gives ${SCANS_PER_PACK} scans without payment. Each account can use a coupon once.`}
         />
       </Sheet>
     </Screen>
