@@ -134,8 +134,8 @@ Notes:
 - The app sells **5 scans for ₹19**, as often as a student likes. Scans don't expire, and one is used only when classes are found.
 - This replaces the limits in section 4 (3 a day, 15 a semester). The only daily limit now is 15 tries per account, to stop unlimited free AI calls.
 - Accounts with Premium on Dec 26 (19 of them) got 15 scans each.
-- Old installs still sell Premium at `premium_price` and get 15 scans for it. The new app uses `scan_pack_price`, which you change on the Admin screen.
-- Migration: `supabase/migrations/20261226120000_scan_packs.sql`. It and all four functions are deployed.
+- Old installs still sell Premium at `premium_price` and get 15 scans for it. The new app sells the packs listed on the Admin screen, where you add, edit and delete them (`scan_packs` table).
+- Migration: `20261226120000_scan_packs.sql` and `20261226150000_editable_scan_packs.sql`. They and all four functions are deployed.
 
 ## Checklist
 

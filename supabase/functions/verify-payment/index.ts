@@ -1,7 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { grantPremium } from '../_shared/premium.ts'
-import { grantScans, productOf, scansFor } from '../_shared/scans.ts'
+import { grantScans, productOf, scansOnOrder } from '../_shared/scans.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -104,7 +104,7 @@ serve(async (req) => {
     let scansAdded: number
     try {
       if (product === 'premium') premiumUntil = await grantPremium(supabase, user.id, 'Paid', orderCreatedAt)
-      scansAdded = await grantScans(supabase, user.id, scansFor(product), `order:${razorpay_order_id}`)
+      scansAdded = await grantScans(supabase, user.id, scansOnOrder(order.notes), `order:${razorpay_order_id}`)
     } catch (e: any) {
       console.error("Failed to credit a verified payment:", e)
       throw new Error('Payment verified, but database update failed: ' + e.message)

@@ -2,7 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { grantPremium } from '../_shared/premium.ts'
 import { amountInPaise, discountOf } from '../_shared/pricing.ts'
-import { grantScans, priceKey, productOf, scansFor } from '../_shared/scans.ts'
+import { grantScans, loadOffer, PACK_GONE, productOf } from '../_shared/scans.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -43,9 +43,11 @@ serve(async (req) => {
     // Read the product and optional couponCode from the request body
     let couponCode: string | undefined = undefined
     let product = productOf(undefined)
+    let packId: unknown = undefined
     try {
       const body = await req.json()
       product = productOf(body?.product)
+      packId = body?.packId
       if (typeof body?.couponCode === 'string' && body.couponCode.trim()) {
         couponCode = body.couponCode.trim().toUpperCase()
       }
@@ -53,21 +55,9 @@ serve(async (req) => {
       // Body may be empty, ignore
     }
 
-    // 1. Fetch dynamic price from app_settings table
-    const { data: priceData, error: priceError } = await supabase
-      .from('app_settings')
-      .select('value')
-      .eq('key', priceKey(product))
-      .single()
-
-    if (priceError || !priceData) {
-      throw new Error('Failed to retrieve the price setting.')
-    }
-
-    const baseAmountInInr = parseFloat(priceData.value)
-    if (!Number.isFinite(baseAmountInInr) || baseAmountInInr < 0) {
-      throw new Error('The price setting is invalid.')
-    }
+    // 1. Price and size of what's being bought
+    const offer = await loadOffer(supabase, product, packId)
+    if (!offer) return json({ code: 'pack_gone', error: PACK_GONE }, 400)
 
     let discountPercent = 0
     if (couponCode) {
@@ -96,12 +86,12 @@ serve(async (req) => {
     }
 
     // Same calculation check-coupon shows the student, including Razorpay's ₹1 minimum
-    const amount = amountInPaise(baseAmountInInr, discountPercent)
+    const amount = amountInPaise(offer.price, discountPercent)
 
     // 2. Fully discounted: no payment needed, unlock directly on the server.
     if (amount <= 0) {
       const premiumUntil = product === 'premium' ? await grantPremium(supabase, user.id, 'Code', new Date()) : undefined
-      const scansAdded = await grantScans(supabase, user.id, scansFor(product), couponCode ? `coupon:${couponCode}` : 'free')
+      const scansAdded = await grantScans(supabase, user.id, offer.scans, couponCode ? `coupon:${couponCode}` : 'free')
 
       if (couponCode) {
         const { error: redemptionError } = await supabase
@@ -131,6 +121,7 @@ serve(async (req) => {
           user_id: user.id,
           coupon_code: couponCode ?? '',
           product,
+          scans: String(offer.scans),
         },
       })
     })

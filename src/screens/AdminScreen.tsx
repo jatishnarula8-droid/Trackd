@@ -4,7 +4,7 @@ import { useNavigation } from '@react-navigation/native';
 import { Trash2 } from 'lucide-react-native';
 import { supabase } from '../services/supabase';
 import { checkIsAdmin } from '../services/admin';
-import { SCANS_PER_PACK } from '../store';
+import { loadScanPacks, rupees, ScanPack } from '../services/functions';
 import { colors, GUTTER, HIT } from '../theme';
 import { Button, Field, Screen, Sheet, showToast, Skeleton, Surface, T, TopBar } from '../ui';
 
@@ -23,8 +23,13 @@ export function AdminScreen() {
   const [discount, setDiscount] = useState('100');
   const [adding, setAdding] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [price, setPrice] = useState('');
-  const [savingPrice, setSavingPrice] = useState(false);
+  const [packs, setPacks] = useState<ScanPack[] | null>(null);
+  const [packSheetOpen, setPackSheetOpen] = useState(false);
+  /** null while adding a new pack */
+  const [editingPack, setEditingPack] = useState<ScanPack | null>(null);
+  const [packScans, setPackScans] = useState('');
+  const [packPrice, setPackPrice] = useState('');
+  const [savingPack, setSavingPack] = useState(false);
 
   const loadCoupons = async () => {
     setLoading(true);
@@ -40,23 +45,59 @@ export function AdminScreen() {
       if (!ok) navigation.goBack();
     });
     loadCoupons();
-    supabase
-      .from('app_settings')
-      .select('value')
-      .eq('key', 'scan_pack_price')
-      .maybeSingle()
-      .then(({ data }) => data?.value && setPrice(data.value));
+    loadPacks();
   }, []);
 
-  const savePrice = async () => {
-    const p = price.trim();
-    if (!p || isNaN(Number(p)) || Number(p) < 0) return Alert.alert('Enter a price in rupees');
-    setSavingPrice(true);
-    const { error } = await supabase.from('app_settings').upsert({ key: 'scan_pack_price', value: p });
-    setSavingPrice(false);
-    if (error) Alert.alert("Couldn't save the price", error.message);
-    else showToast(`Price saved: ₹${p}`);
+  const loadPacks = async () => {
+    try {
+      setPacks(await loadScanPacks());
+    } catch (e: any) {
+      setPacks((current) => current ?? []);
+      Alert.alert("Couldn't load packs", e.message);
+    }
   };
+
+  const openPack = (p: ScanPack | null) => {
+    setEditingPack(p);
+    setPackScans(p ? String(p.scans) : '');
+    setPackPrice(p ? rupees(p.price) : '');
+    setPackSheetOpen(true);
+  };
+
+  const savePack = async () => {
+    const scans = Number(packScans.trim());
+    const price = Number(packPrice.trim());
+    if (!Number.isInteger(scans) || scans < 1 || scans > 1000) return Alert.alert('Scans must be a whole number from 1 to 1000');
+    if (!packPrice.trim() || !Number.isFinite(price) || price < 1 || price > 10000) return Alert.alert('Price must be from ₹1 to ₹10,000');
+    setSavingPack(true);
+    const row = { scans, price_inr: Math.round(price * 100) / 100 };
+    // .select() so a write the database quietly ignores (not an admin, or already deleted) is noticed
+    const { data, error } = editingPack
+      ? await supabase.from('scan_packs').update(row).eq('id', editingPack.id).select('id')
+      : await supabase.from('scan_packs').insert(row).select('id');
+    setSavingPack(false);
+    if (error || !data?.length) return Alert.alert("Couldn't save the pack", error?.message || 'It may have been deleted. Close this and try again.');
+    setPackSheetOpen(false);
+    showToast(editingPack ? 'Pack saved' : 'Pack added');
+    loadPacks();
+  };
+
+  const removePack = (p: ScanPack) =>
+    Alert.alert(`Delete ${p.scans} scans for ₹${rupees(p.price)}?`, 'Students can no longer buy it. Anyone who already did keeps their scans.', [
+      { text: 'Keep pack', style: 'cancel' },
+      {
+        text: 'Delete pack',
+        style: 'destructive',
+        onPress: async () => {
+          const { error } = await supabase.from('scan_packs').delete().eq('id', p.id);
+          if (error) Alert.alert("Couldn't delete the pack", error.message);
+          else {
+            showToast('Pack deleted');
+            loadPacks();
+          }
+        },
+      },
+    ]);
 
   const addCoupon = async () => {
     const c = code.trim().toUpperCase();
@@ -93,12 +134,31 @@ export function AdminScreen() {
 
   return (
     <Screen>
-      <TopBar title="Coupons and price" onBack={() => navigation.goBack()} />
+      <TopBar title="Packs and coupons" onBack={() => navigation.goBack()} />
       <ScrollView contentContainerStyle={{ paddingHorizontal: GUTTER, paddingBottom: 48 }} keyboardShouldPersistTaps="handled">
-        <View style={styles.inline}>
-          <Field label={`Scan pack price (₹ for ${SCANS_PER_PACK} scans)`} value={price} onChangeText={setPrice} keyboardType="decimal-pad" style={{ flex: 1 }} />
-          <Button label="Save price" variant="secondary" onPress={savePrice} loading={savingPrice} style={styles.inlineBtn} />
+        <View style={[styles.listHead, { marginTop: 8 }]}>
+          <T v="title" style={{ flex: 1 }} accessibilityRole="header">Scan packs</T>
+          <Button label="New pack" variant="secondary" onPress={() => openPack(null)} />
         </View>
+        <Surface>
+          {packs === null ? (
+            <View style={styles.coupon}><Skeleton width="50%" height={16} /></View>
+          ) : packs.length === 0 ? (
+            <T v="body" color={colors.inkSoft} style={{ padding: 16 }}>No packs. Students can't buy scans until you add one.</T>
+          ) : (
+            packs.map((p, i) => (
+              <View key={p.id} style={[styles.coupon, i < packs.length - 1 && styles.rule]}>
+                <Pressable onPress={() => openPack(p)} accessibilityRole="button" accessibilityLabel={`Edit ${p.scans} scans for ${rupees(p.price)} rupees`} style={styles.packText}>
+                  <T v="bodyStrong" tabular>{p.scans} {p.scans === 1 ? 'scan' : 'scans'} for ₹{rupees(p.price)}</T>
+                  <T v="small" color={colors.inkSoft} tabular>₹{(p.price / p.scans).toFixed(2)} a scan. Tap to edit.</T>
+                </Pressable>
+                <Pressable onPress={() => removePack(p)} accessibilityRole="button" accessibilityLabel={`Delete ${p.scans} scans for ${rupees(p.price)} rupees`} style={styles.del}>
+                  <Trash2 color={colors.danger} size={20} strokeWidth={1.75} />
+                </Pressable>
+              </View>
+            ))
+          )}
+        </Surface>
 
         <View style={styles.listHead}>
           <T v="title" style={{ flex: 1 }} accessibilityRole="header">Coupons</T>
@@ -134,6 +194,16 @@ export function AdminScreen() {
         </Surface>
       </ScrollView>
 
+      <Sheet
+        visible={packSheetOpen}
+        title={editingPack ? 'Edit pack' : 'New pack'}
+        onClose={() => setPackSheetOpen(false)}
+        footer={<Button label={editingPack ? 'Save pack' : 'Add pack'} onPress={savePack} loading={savingPack} />}
+      >
+        <Field label="Number of scans" value={packScans} onChangeText={setPackScans} keyboardType="number-pad" maxLength={4} placeholder="5" />
+        <Field label="Price (₹)" value={packPrice} onChangeText={setPackPrice} keyboardType="decimal-pad" maxLength={8} placeholder="19" />
+      </Sheet>
+
       <Sheet visible={sheetOpen} title="New coupon" onClose={() => setSheetOpen(false)} footer={<Button label="Add coupon" onPress={addCoupon} loading={adding} />}>
         <Field label="Code" value={code} onChangeText={setCode} autoCapitalize="characters" autoCorrect={false} placeholder="FRESHERS50" />
         <Field
@@ -142,7 +212,7 @@ export function AdminScreen() {
           onChangeText={setDiscount}
           keyboardType="number-pad"
           maxLength={3}
-          hint={`100% gives ${SCANS_PER_PACK} scans without payment. Each account can use a coupon once.`}
+          hint="Works on every pack. 100% gives the chosen pack, even the largest, without payment. Each account can use a coupon once."
         />
       </Sheet>
     </Screen>
@@ -150,8 +220,7 @@ export function AdminScreen() {
 }
 
 const styles = StyleSheet.create({
-  inline: { flexDirection: 'row', gap: 10, marginTop: 8, alignItems: 'flex-start' },
-  inlineBtn: { marginTop: 26, height: 52 },
+  packText: { flex: 1, minHeight: HIT, justifyContent: 'center' },
   listHead: { flexDirection: 'row', alignItems: 'center', marginTop: 32, marginBottom: 12, marginLeft: 4 },
   coupon: { flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 4, minHeight: 56, paddingVertical: 8, gap: 8 },
   rule: { borderBottomWidth: 1, borderBottomColor: colors.mist },

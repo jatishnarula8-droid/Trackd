@@ -487,7 +487,7 @@ Design every screen in each of these states:
 **10. Timetable scans**
 - **Heading:** "Timetable scans", with the balance under it.
 - **Benefits:** three or four plain rows (e.g. "Scans don't expire").
-- **Price:** "₹19 for 5 scans". Packs can be bought again at any time.
+- **Packs:** one radio row per pack on sale ("5 scans", "₹19"), smallest first and selected. Packs can be bought again at any time.
 - **Coupon:** a coupon field with an *Apply coupon* button. When a coupon applies, show the struck-through price next to the new one.
 - **Primary button:** *Pay ₹19*.
 - **Result:**
@@ -496,7 +496,7 @@ Design every screen in each of these states:
 
 **11. Admin**
 - **Coupons:** a list showing code, discount and uses ("12 of 50"); *New coupon* opens a sheet.
-- **Settings:** scan pack price.
+- **Scan packs:** a list showing scans, price and price per scan; tap to edit, bin to delete, *New pack* opens a sheet.
 - **Style:** dense and functional: the same components, smaller row height (56), no answer panel.
 
 ---

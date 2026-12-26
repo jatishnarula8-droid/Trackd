@@ -7,7 +7,7 @@ import { CHECKS_PER_HOUR, handleCheckCoupon, type CouponDeps } from '../check-co
 import { supabaseUsageStore, type UsageKind, type UsageStatus, type UsageStore } from '../_shared/usage.ts'
 import { amountInPaise, discountOf } from '../_shared/pricing.ts'
 import { addMonths } from '../_shared/premium.ts'
-import { grantScans, priceKey, productOf, SCANS_PER_PACK, scansFor } from '../_shared/scans.ts'
+import { grantScans, loadOffer, productOf, scansOnOrder } from '../_shared/scans.ts'
 import { isBusy, MAX_FILE_BYTES, parseJsonResponse, parseTimetable } from '../_shared/timetable.ts'
 
 // ---------------------------------------------------------------- fakes
@@ -268,14 +268,14 @@ Deno.test('parse: no keys configured gives a clear 503', async () => {
 })
 
 Deno.test('parse: a pack of 5 gives 5 scans, all usable in one day; another pack gives 5 more', async () => {
-  let total = SCANS_PER_PACK
+  let total = 5
   const deps = parseDeps()
   deps.getTotalScans = () => Promise.resolve(total)
   for (let i = 0; i < 5; i++) assertEquals((await handleParse(parseRequest(), deps)).status, 200, `scan ${i + 1}`)
   const blocked = await handleParse(parseRequest(), deps)
   assertEquals([blocked.status, (await body(blocked)).code], [402, 'no_scans'])
   assertEquals(deps.usage.scans.length, 5, 'a refused request leaves no scan behind')
-  total += SCANS_PER_PACK
+  total += 5
   assertEquals((await handleParse(parseRequest(), deps)).status, 200)
 })
 
@@ -331,7 +331,8 @@ function couponDeps(clock = new Clock(), used: string[] = []) {
     getUserId: (t) => Promise.resolve(t === 'good' ? 'user-1' : null),
     findCoupon: (code) => Promise.resolve(COUPONS[code]),
     hasUsed: (_u, code) => Promise.resolve(used.includes(code)),
-    getBasePrice: (product) => Promise.resolve(product === 'scan_pack' ? 19 : 25),
+    getOffer: (product, packId) =>
+      Promise.resolve(product === 'premium' ? { price: 25, scans: 15 } : packId === 7 ? { price: 19, scans: 5 } : null),
     usage: new MemoryUsage(clock),
     now: clock.now,
     log: () => {},
@@ -355,10 +356,12 @@ Deno.test('coupon: valid codes return the price create-order will charge', async
   assertEquals((await body(await handleCheckCoupon(couponRequest('EMPTY'), deps))).price, 25, 'empty discount = 0%, as before')
 })
 
-Deno.test('coupon: the app buying a scan pack is quoted the pack price', async () => {
-  const req = new Request('http://x', { method: 'POST', headers: { Authorization: 'Bearer good' }, body: JSON.stringify({ code: 'HALF', product: 'scan_pack' }) })
-  const b = await body(await handleCheckCoupon(req, couponDeps()))
+Deno.test('coupon: a scan pack is quoted its own price; a deleted pack is refused', async () => {
+  const ask = (packId: number) => new Request('http://x', { method: 'POST', headers: { Authorization: 'Bearer good' }, body: JSON.stringify({ code: 'HALF', product: 'scan_pack', packId }) })
+  const b = await body(await handleCheckCoupon(ask(7), couponDeps()))
   assertEquals([b.basePrice, b.price], [19, 9.5])
+  const gone = await handleCheckCoupon(ask(8), couponDeps())
+  assertEquals([gone.status, (await body(gone)).code], [400, 'pack_gone'])
 })
 
 Deno.test('coupon: unknown, used and malformed codes all get the same answer', async () => {
@@ -400,8 +403,25 @@ Deno.test('premium (old installs): 5 calendar months, clamped to the month end',
 
 Deno.test('products: only an explicit scan pack is one; old installs send nothing and get Premium', () => {
   assertEquals([productOf('scan_pack'), productOf(undefined), productOf('x')], ['scan_pack', 'premium', 'premium'])
-  assertEquals([scansFor('scan_pack'), scansFor('premium')], [5, 15])
-  assertEquals([priceKey('scan_pack'), priceKey('premium')], ['scan_pack_price', 'premium_price'])
+})
+
+Deno.test('loadOffer: reads the chosen pack from the database, and null once it is deleted', async () => {
+  const urls: string[] = []
+  const client = (rows: unknown) =>
+    createClient('http://db.test', 'service-key', {
+      global: { fetch: ((u: string | URL | Request) => (urls.push(String(u)), Promise.resolve(Response.json(rows)))) as typeof fetch },
+    })
+  assertEquals(await loadOffer(client([{ scans: 15, price_inr: 49 }]), 'scan_pack', 3), { price: 49, scans: 15 })
+  assertStringIncludes(urls[0], '/scan_packs?')
+  assertStringIncludes(urls[0], 'id=eq.3')
+  assertEquals(await loadOffer(client([]), 'scan_pack', 3), null)
+  assertEquals(await loadOffer(client([{ scans: 1, price_inr: 1 }]), 'scan_pack', '3 or 1=1'), null, 'only a number is accepted')
+  assertEquals(await loadOffer(client({ value: '49' }), 'premium', undefined), { price: 49, scans: 15 })
+})
+
+Deno.test('scansOnOrder: a paid order adds the scans it was sold with', () => {
+  assertEquals(scansOnOrder({ product: 'scan_pack', scans: '12' }), 12)
+  assertEquals([scansOnOrder({ product: 'scan_pack' }), scansOnOrder({}), scansOnOrder({ scans: '-4' })], [5, 15, 15])
 })
 
 Deno.test('grantScans: the same payment is credited once; other database errors are not hidden', async () => {

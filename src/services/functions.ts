@@ -56,17 +56,36 @@ export interface CouponCheck {
   free?: boolean;
 }
 
-export const checkCoupon = (code: string) => callFunction<CouponCheck>('check-coupon', { code, product: SCAN_PACK });
+export const checkCoupon = (code: string, packId: number) =>
+  callFunction<CouponCheck>('check-coupon', { code, product: SCAN_PACK, packId });
+
+/** A pack on sale. Admins edit these; the server looks the price and size up again when someone pays. */
+export interface ScanPack {
+  id: number;
+  scans: number;
+  price: number;
+}
+
+/** Packs on sale, smallest first. Throws if they can't be loaded. */
+export async function loadScanPacks(): Promise<ScanPack[]> {
+  const { data, error } = await supabase.from('scan_packs').select('id, scans, price_inr').order('scans').order('price_inr');
+  if (error) throw new Error(error.message);
+  return (data || []).map((p) => ({ id: p.id, scans: p.scans, price: Number(p.price_inr) }));
+}
+
+/** ₹ amounts: whole rupees without decimals, otherwise two places */
+export const rupees = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(2));
 
 export interface ScanOrder {
   /** Set when a 100% coupon added the scans without payment */
   unlocked?: boolean;
+  scansAdded?: number;
   orderId?: string;
   amount?: number;
 }
 
-export const createScanOrder = (couponCode?: string) =>
-  callFunction<ScanOrder>('create-order', { product: SCAN_PACK, couponCode });
+export const createScanOrder = (packId: number, couponCode?: string) =>
+  callFunction<ScanOrder>('create-order', { product: SCAN_PACK, packId, couponCode });
 
 export interface PaymentProof {
   razorpay_payment_id: string;

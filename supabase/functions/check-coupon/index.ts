@@ -1,5 +1,5 @@
 import { adminClient, userIdFromToken } from '../_shared/clients.ts'
-import { priceKey } from '../_shared/scans.ts'
+import { loadOffer } from '../_shared/scans.ts'
 import { supabaseUsageStore } from '../_shared/usage.ts'
 import { handleCheckCoupon } from './handler.ts'
 
@@ -23,12 +23,7 @@ Deno.serve((req) =>
       if (error) throw new Error(`redemption lookup failed: ${error.message}`)
       return !!data
     },
-    getBasePrice: async (product) => {
-      const { data, error } = await supabase.from('app_settings').select('value').eq('key', priceKey(product)).single()
-      const price = parseFloat(data?.value)
-      if (error || !Number.isFinite(price) || price < 0) throw new Error(`${priceKey(product)} setting is missing or invalid`)
-      return price
-    },
+    getOffer: (product, packId) => loadOffer(supabase, product, packId),
     usage: supabaseUsageStore(supabase),
   })
 )

@@ -138,7 +138,7 @@ export function ProfileScreen() {
 
         {isAdmin && (
           <Group title="Admin">
-            <Row title="Coupons and price" onPress={() => navigation.navigate('Admin')} last />
+            <Row title="Packs and coupons" onPress={() => navigation.navigate('Admin')} last />
           </Group>
         )}
 

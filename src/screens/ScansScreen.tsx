@@ -1,18 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { ScrollView, StyleSheet, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { Check } from 'lucide-react-native';
 // @ts-ignore - no types shipped
 import RazorpayCheckout from 'react-native-razorpay';
-import { SCANS_PER_PACK, scansText, useAppStore } from '../store';
+import { scansText, useAppStore } from '../store';
 import { supabase } from '../services/supabase';
-import { checkCoupon, confirmPayment, createScanOrder, FunctionError } from '../services/functions';
-import { colors, GUTTER } from '../theme';
-import { Button, Field, Screen, showToast, Surface, T, TopBar } from '../ui';
+import { checkCoupon, confirmPayment, createScanOrder, FunctionError, loadScanPacks, rupees, ScanPack } from '../services/functions';
+import { colors, GUTTER, radius } from '../theme';
+import { Button, Field, Screen, showToast, Skeleton, Surface, T, TopBar } from '../ui';
 
 const INVALID_COUPON = "That coupon isn't valid or has already been used.";
-/** ₹ amounts: whole rupees without decimals, otherwise two places */
-const rupees = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+const scanCount = (n: number) => `${n} ${n === 1 ? 'scan' : 'scans'}`;
 
 const BENEFITS = [
   'Add your timetable from a photo or PDF instead of typing it',
@@ -26,46 +25,60 @@ export function ScansScreen() {
   const scansLeft = useAppStore((s) => s.scansLeft);
   const refreshScans = useAppStore((s) => s.refreshScans);
 
-  const [basePrice, setBasePrice] = useState('19');
-  const [price, setPrice] = useState('19');
+  // null = loading
+  const [packs, setPacks] = useState<ScanPack[] | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [packId, setPackId] = useState<number | null>(null);
   const [coupon, setCoupon] = useState('');
-  const [appliedCoupon, setAppliedCoupon] = useState<string | null>(null);
+  const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discount: number } | null>(null);
   const [couponMsg, setCouponMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [checking, setChecking] = useState(false);
   const [paying, setPaying] = useState(false);
   const [payError, setPayError] = useState<string | null>(null);
-  const [justAdded, setJustAdded] = useState(false);
+  const [addedScans, setAddedScans] = useState<number | null>(null);
 
   useEffect(() => {
     refreshScans();
-    supabase
-      .from('app_settings')
-      .select('value')
-      .eq('key', 'scan_pack_price')
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data?.value) {
-          setBasePrice(data.value);
-          setPrice(data.value);
-        }
-      });
+    loadPacks();
   }, []);
 
-  const added = () => {
+  const loadPacks = async () => {
+    setLoadFailed(false);
+    try {
+      const list = await loadScanPacks();
+      setPacks(list);
+      setPackId((current) => (list.some((p) => p.id === current) ? current : (list[0]?.id ?? null)));
+    } catch {
+      setLoadFailed(true);
+    }
+  };
+
+  const pack = packs?.find((p) => p.id === packId);
+  /** Same sum as amountInPaise() on the server, which decides the real charge (₹1 minimum) */
+  const priceOf = (p: ScanPack) =>
+    appliedCoupon ? Math.max(1, Math.round(p.price * (100 - appliedCoupon.discount)) / 100) : p.price;
+
+  const added = (scans: number) => {
     refreshScans();
-    setJustAdded(true);
+    setAddedScans(scans);
+  };
+
+  /** A pack edited or removed by an admin while this screen was open */
+  const reloadIfGone = (e: unknown) => {
+    if (e instanceof FunctionError && e.code === 'pack_gone') loadPacks();
   };
 
   const pay = async () => {
+    if (!pack) return;
     setPaying(true);
     setPayError(null);
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      const order = await createScanOrder(appliedCoupon || undefined);
-      if (order.unlocked) return added();
+      const order = await createScanOrder(pack.id, appliedCoupon?.code);
+      if (order.unlocked) return added(order.scansAdded ?? pack.scans);
 
       const result = await RazorpayCheckout.open({
-        description: `${SCANS_PER_PACK} timetable scans`,
+        description: `Timetable scans: ${pack.scans}`,
         currency: 'INR',
         key: process.env.EXPO_PUBLIC_RAZORPAY_KEY_ID || '',
         amount: order.amount,
@@ -88,8 +101,9 @@ export function ScansScreen() {
         );
         return;
       }
-      added();
+      added(pack.scans);
     } catch (e: any) {
+      reloadIfGone(e);
       // Razorpay rejects with { code, description } when the user closes checkout
       if (/cancel/i.test(String(e?.description || e?.message || ''))) return;
       setPayError(
@@ -102,44 +116,42 @@ export function ScansScreen() {
 
   const applyCoupon = async () => {
     const code = coupon.trim().toUpperCase();
-    if (!code) return;
+    if (!code || !pack) return;
     setChecking(true);
     setCouponMsg(null);
     try {
       // The server checks the code; students can't read the coupons table any more
-      const check = await checkCoupon(code);
+      const check = await checkCoupon(code, pack.id);
       if (!check.valid) {
         setCouponMsg({ ok: false, text: check.error || INVALID_COUPON });
         return;
       }
       if (check.free) {
         // create-order re-checks the code and adds the scans itself
-        const order = await createScanOrder(code);
+        const order = await createScanOrder(pack.id, code);
         if (!order.unlocked) throw new Error(INVALID_COUPON);
         setCoupon('');
-        added();
+        added(order.scansAdded ?? pack.scans);
         return;
       }
-      const base = check.basePrice ?? parseFloat(basePrice);
-      const next = check.price ?? base;
-      setBasePrice(rupees(base));
-      setPrice(rupees(next));
-      setAppliedCoupon(code);
+      const discount = check.discountPercent ?? 0;
+      setAppliedCoupon({ code, discount });
       setCoupon('');
       setCouponMsg(null);
-      showToast(`Coupon applied: ₹${rupees(base - next)} off`);
+      showToast(`Coupon applied: ${discount}% off`);
     } catch (e: any) {
+      reloadIfGone(e);
       setCouponMsg({ ok: false, text: e.message || "Couldn't check the coupon. Check your connection, then try again." });
     } finally {
       setChecking(false);
     }
   };
 
-  if (justAdded) {
+  if (addedScans !== null) {
     return (
       <Screen edges={['top', 'left', 'right', 'bottom']}>
         <View style={styles.done} accessibilityLiveRegion="polite">
-          <T v="heading" accessibilityRole="header">{SCANS_PER_PACK} scans added.</T>
+          <T v="heading" accessibilityRole="header">{scanCount(addedScans)} added.</T>
           <T v="body" color={colors.inkSoft} style={{ marginTop: 8 }}>
             Add your timetable from a photo or PDF whenever you're ready. Your scans don't expire.
           </T>
@@ -168,37 +180,75 @@ export function ScansScreen() {
           ))}
         </Surface>
 
-        <View style={styles.priceRow} accessible accessibilityLabel={`${price} rupees for ${SCANS_PER_PACK} scans${price !== basePrice ? `, usually ${basePrice} rupees` : ''}`}>
-          <T v="figure" tabular>₹{price}</T>
-          {price !== basePrice && (
-            <T v="title" tabular color={colors.inkSoft} style={{ textDecorationLine: 'line-through' }}>₹{basePrice}</T>
-          )}
-        </View>
-        <T v="body" color={colors.inkSoft}>for {SCANS_PER_PACK} scans</T>
+        {loadFailed ? (
+          <View style={{ marginTop: 24, gap: 12 }}>
+            <T v="body" color={colors.danger}>Couldn't load the packs. Check your connection, then try again.</T>
+            <Button label="Try again" variant="secondary" onPress={loadPacks} />
+          </View>
+        ) : packs === null ? (
+          <Surface style={styles.packs}>
+            <View style={styles.pack}><Skeleton width="40%" height={16} /></View>
+          </Surface>
+        ) : packs.length === 0 ? (
+          <T v="body" color={colors.inkSoft} style={{ marginTop: 24 }}>No packs are on sale right now. You can still type your timetable in for free.</T>
+        ) : (
+          <Surface style={styles.packs}>
+            <View accessibilityRole="radiogroup">
+              {packs.map((p, i) => {
+                const selected = p.id === packId;
+                const price = priceOf(p);
+                return (
+                  <Pressable
+                    key={p.id}
+                    onPress={() => setPackId(p.id)}
+                    disabled={paying || checking}
+                    style={({ pressed }) => [styles.pack, i < packs.length - 1 && styles.rule, pressed && { backgroundColor: colors.canvas }]}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: selected }}
+                    accessibilityLabel={`${scanCount(p.scans)} for ${rupees(price)} rupees${price !== p.price ? `, usually ${rupees(p.price)} rupees` : ''}`}
+                  >
+                    <View style={[styles.radio, selected && styles.radioOn]}>
+                      {selected && <Check color={colors.ink} size={14} strokeWidth={3} />}
+                    </View>
+                    <T v="bodyStrong" style={{ flex: 1 }}>{scanCount(p.scans)}</T>
+                    {price !== p.price && (
+                      <T v="body" tabular color={colors.inkSoft} style={{ textDecorationLine: 'line-through' }}>₹{rupees(p.price)}</T>
+                    )}
+                    <T v="title" tabular>₹{rupees(price)}</T>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </Surface>
+        )}
 
-        <View style={styles.coupon}>
-          <Field
-            label="Coupon"
-            value={coupon}
-            onChangeText={(t) => {
-              setCoupon(t);
-              setCouponMsg(null);
-            }}
-            autoCapitalize="characters"
-            autoCorrect={false}
-            placeholder={appliedCoupon ? `${appliedCoupon} applied` : 'FRESHERS50'}
-            error={couponMsg && !couponMsg.ok ? couponMsg.text : undefined}
-            style={{ flex: 1 }}
-          />
-          <Button label="Apply coupon" variant="secondary" onPress={applyCoupon} loading={checking} disabled={!coupon.trim()} style={styles.applyBtn} />
-        </View>
+        {!!pack && (
+          <View style={styles.coupon}>
+            <Field
+              label="Coupon"
+              value={coupon}
+              onChangeText={(t) => {
+                setCoupon(t);
+                setCouponMsg(null);
+              }}
+              autoCapitalize="characters"
+              autoCorrect={false}
+              placeholder={appliedCoupon ? `${appliedCoupon.code} applied` : 'FRESHERS50'}
+              error={couponMsg && !couponMsg.ok ? couponMsg.text : undefined}
+              style={{ flex: 1 }}
+            />
+            <Button label="Apply coupon" variant="secondary" onPress={applyCoupon} loading={checking} disabled={!coupon.trim()} style={styles.applyBtn} />
+          </View>
+        )}
       </ScrollView>
 
-      <View style={styles.footer}>
-        {!!payError && <T v="small" color={colors.danger} style={{ marginBottom: 8 }}>{payError}</T>}
-        <Button label={`Pay ₹${price}`} onPress={pay} loading={paying} />
-        <T v="small" color={colors.inkSoft} style={{ marginTop: 8 }}>Paid through Razorpay: UPI, cards and netbanking.</T>
-      </View>
+      {!!pack && (
+        <View style={styles.footer}>
+          {!!payError && <T v="small" color={colors.danger} style={{ marginBottom: 8 }}>{payError}</T>}
+          <Button label={`Pay ₹${rupees(priceOf(pack))}`} onPress={pay} loading={paying} />
+          <T v="small" color={colors.inkSoft} style={{ marginTop: 8 }}>Paid through Razorpay: UPI, cards and netbanking.</T>
+        </View>
+      )}
     </Screen>
   );
 }
@@ -208,7 +258,10 @@ const styles = StyleSheet.create({
   benefits: { marginTop: 24 },
   benefit: { flexDirection: 'row', gap: 12, alignItems: 'flex-start', padding: 16 },
   rule: { borderBottomWidth: 1, borderBottomColor: colors.mist },
-  priceRow: { flexDirection: 'row', alignItems: 'baseline', gap: 12, marginTop: 32 },
+  packs: { marginTop: 24 },
+  pack: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 12, minHeight: 60 },
+  radio: { width: 24, height: 24, borderRadius: radius.pill, borderWidth: 1.5, borderColor: colors.lineStrong, alignItems: 'center', justifyContent: 'center' },
+  radioOn: { backgroundColor: colors.iris, borderColor: colors.ink },
   coupon: { flexDirection: 'row', gap: 10, marginTop: 28, alignItems: 'flex-start' },
   applyBtn: { marginTop: 26, height: 52 },
   footer: { paddingHorizontal: GUTTER, paddingTop: 12, paddingBottom: 16 },

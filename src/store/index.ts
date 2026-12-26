@@ -98,9 +98,6 @@ async function deleteRecordRemote(id: string) {
   if (error) console.error('Error deleting attendance record in DB:', error);
 }
 
-/** Scans in one pack. The server decides what a payment adds; this is only for the wording. */
-export const SCANS_PER_PACK = 5;
-
 export const scansText = (n: number) => `${n} ${n === 1 ? 'scan' : 'scans'} left`;
 
 const newId = () => `${Date.now()}${Math.random().toString().slice(2, 10)}`;

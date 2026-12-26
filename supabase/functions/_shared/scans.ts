@@ -1,7 +1,5 @@
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2'
 
-/** What the current app sells. It sends `product: 'scan_pack'`. */
-export const SCANS_PER_PACK = 5
 /** What Premium included. Old installs still sell it; they send no product. */
 export const SCANS_PER_PREMIUM = 15
 
@@ -10,10 +8,44 @@ export type Product = 'scan_pack' | 'premium'
 /** Anything other than an explicit scan pack is an old install buying Premium. */
 export const productOf = (raw: unknown): Product => (raw === 'scan_pack' ? 'scan_pack' : 'premium')
 
-/** The app_settings key holding a product's price in rupees. */
-export const priceKey = (product: Product) => (product === 'scan_pack' ? 'scan_pack_price' : 'premium_price')
+/** What's being sold: its full price in rupees and the scans it adds. */
+export interface Offer {
+  price: number
+  scans: number
+}
 
-export const scansFor = (product: Product) => (product === 'scan_pack' ? SCANS_PER_PACK : SCANS_PER_PREMIUM)
+export const PACK_GONE = "That pack isn't on sale any more. Go back and choose another."
+
+/**
+ * Looks up the price and size on the server, never from the app. Packs are the scan_packs rows an
+ * admin edits; no packId means the smallest pack. Returns null if the pack has been deleted.
+ */
+export async function loadOffer(supabase: SupabaseClient, product: Product, packId: unknown): Promise<Offer | null> {
+  if (product === 'premium') {
+    const { data, error } = await supabase.from('app_settings').select('value').eq('key', 'premium_price').single()
+    const price = parseFloat(data?.value)
+    if (error || !Number.isFinite(price) || price < 0) throw new Error('premium_price setting is missing or invalid')
+    return { price, scans: SCANS_PER_PREMIUM }
+  }
+  let query = supabase.from('scan_packs').select('scans, price_inr')
+  if (packId !== undefined && packId !== null) {
+    if (!Number.isSafeInteger(packId)) return null
+    query = query.eq('id', packId)
+  }
+  const { data, error } = await query.order('scans').limit(1).maybeSingle()
+  if (error) throw new Error(`scan pack lookup failed: ${error.message}`)
+  return data ? { price: Number(data.price_inr), scans: data.scans } : null
+}
+
+/**
+ * Scans a paid order adds. The number is written on the order when it's created, so editing or
+ * deleting a pack while someone is paying doesn't change what they get.
+ */
+export function scansOnOrder(notes: { product?: unknown; scans?: unknown }): number {
+  const scans = Number(notes.scans)
+  if (Number.isSafeInteger(scans) && scans > 0) return scans
+  return productOf(notes.product) === 'premium' ? SCANS_PER_PREMIUM : 5 // orders made before packs were editable
+}
 
 /**
  * Adds scans to an account. `reference` names the payment or coupon; the table allows each one once
